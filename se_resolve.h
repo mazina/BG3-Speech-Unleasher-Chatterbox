@@ -17,7 +17,7 @@ using Byte=unsigned char;
 #include "vendor/camera_resolver/runtime_resolver.h"
 struct SeResolution {
  std::array<uint32_t,size_t(RuntimeResolver::Id::Count)> rva{};
- uint32_t initializeSlot=0,timestamp=0,imageSize=0;
+ uint32_t timestamp=0,imageSize=0;
 };
 inline SeResolution ResolveSe(std::filesystem::path const& path) {
  using namespace RuntimeResolver;
@@ -37,19 +37,9 @@ inline SeResolution ResolveSe(std::filesystem::path const& path) {
   memcpy(mapped.data()+s.VirtualAddress,raw.data()+s.PointerToRawData,s.SizeOfRawData);
   image.sections.push_back({s.VirtualAddress,std::max(s.Misc.VirtualSize,s.SizeOfRawData),s.Characteristics});
  }
- constexpr Name bindings[]={{Id::ClientInitialize,"ClientState::Initialize"},{Id::LoadScript,"State::LoadScript"},{Id::SetTop,"lua_settop"},{Id::PushString,"lua_pushstring"},{Id::PushClosure,"lua_pushcclosure"},{Id::SetTable,"lua_settable"},{Id::CheckStack,"lua_checkstack"},{Id::Index,"index2addr"},{Id::ToLString,"lua_tolstring"}};
+ constexpr Name bindings[]={{Id::LoadScript,"State::LoadScript"},{Id::SetTop,"lua_settop"},{Id::PushString,"lua_pushstring"},{Id::PushClosure,"lua_pushcclosure"},{Id::SetTable,"lua_settable"},{Id::CheckStack,"lua_checkstack"},{Id::Index,"index2addr"},{Id::ToLString,"lua_tolstring"}};
  Resolution resolved;std::string why;
  if(!ValidateImage(image,why)||!Discover(image,resolved,why,bindings))throw std::runtime_error("Chatterbox binding resolver: "+why);
  SeResolution out;out.rva=resolved.rva;out.timestamp=nt.FileHeader.TimeDateStamp;out.imageSize=nt.OptionalHeader.SizeOfImage;
- // Select the unique read-only virtual table whose first slot is the validated
- // client initializer and whose following slot is executable. No fixed RVA or
- // SE-owned object displacement is used here; a second candidate is rejected.
- auto initialize=image.pointerBase+out.rva[Slot(Id::ClientInitialize)];
- for(auto const& s:image.sections){if(!(s.flags&IMAGE_SCN_MEM_READ)||(s.flags&(IMAGE_SCN_MEM_WRITE|IMAGE_SCN_MEM_EXECUTE)))continue;
-  for(uint32_t n=0;n+16<=s.bytes;n+=8){uint64_t entry{},next{};uint32_t nextFunction{};auto at=s.rva+n;
-   if(!image.Read(at,entry)||entry!=initialize||!image.Read(at+8,next)||!image.Pointer(next,nextFunction)||!image.InSection(nextFunction,1,IMAGE_SCN_MEM_EXECUTE))continue;
-   if(out.initializeSlot)fail("Ambiguous client Initialize virtual slot");out.initializeSlot=at;
-  }
- }
- if(!out.initializeSlot)fail("Client Initialize virtual slot unavailable");return out;
+ return out;
 }

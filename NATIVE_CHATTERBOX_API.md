@@ -1,5 +1,7 @@
 # Native Chatterbox API
 
+Requires SE native API 1.0 (introduced in commit `43ee0399`). Client bindings use native Lua lifecycle callbacks and are recreated after Lua resets; no initializer hook chaining is used.
+
 `Mazzle_Chatterbox.dll` adds `Ext.Chatterbox` to the client Lua VM. Requires NativeModLoader and a Script Extender ABI accepted by its instruction resolver. It runs the English Chatterbox Turbo ONNX model in-process and sends mono audio directly to the default Windows output device through XAudio2. No Python process or speech server is used.
 
 ## Example
