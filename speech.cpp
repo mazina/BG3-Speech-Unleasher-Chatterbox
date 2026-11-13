@@ -9,13 +9,30 @@
 #include <mutex>
 #include <thread>
 #include <cmath>
-#include <onnxruntime_c_api.h>
 #include "speech.h"
 #include "native_audio.h"
 #include "cancel.h"
+#ifdef MAZZLE_CHATTERBOX_VULKAN
+#include "vulkan_tts.h"
+#else
+#include <onnxruntime_c_api.h>
 #include "chatterbox/chatterbox.hpp"
+#endif
 using Microsoft::WRL::ComPtr;
 namespace {
+#ifdef MAZZLE_CHATTERBOX_VULKAN
+constexpr char BackendName[] = "ggml-vulkan-language-vulkan-decoder";
+using SynthesisEngine = mazzle::VulkanTTS;
+using VoiceConditioning = mazzle::VulkanTTS::Voice;
+
+std::string CheckCapability(const std::filesystem::path& assets) {
+    return mazzle::VulkanCapability(assets);
+}
+
+void CheckDecoderAssets(const std::filesystem::path&, bool) {}
+#else
+using SynthesisEngine = chatterbox::ChatterboxTTS;
+using VoiceConditioning = chatterbox::Conditionals;
 #ifdef MAZZLE_CHATTERBOX_CUDA
 constexpr char BackendName[] = "onnx-cuda-language-cuda-decoder";
 
@@ -138,6 +155,7 @@ void LoadInferenceRuntime(const std::filesystem::path& assets) {
     if (!getApiBase || !getApiBase()->GetApi(ORT_API_VERSION))
         throw std::runtime_error("Bundled ONNX Runtime has an incompatible API version");
 }
+#endif
 void Check(HRESULT hr){if(FAILED(hr))throw std::runtime_error("Windows audio error: "+std::to_string(uint32_t(hr)));}
 struct FullAudio : IXAudio2VoiceCallback {
  std::vector<float> pcm;IXAudio2SourceVoice* source=nullptr;bool started=false;
@@ -183,9 +201,19 @@ struct SpeechService::Impl {
  #include "streaming.inl"
  void run(){
   HRESULT com=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
-  std::unique_ptr<chatterbox::ChatterboxTTS> tts;
-  std::map<std::string,chatterbox::Conditionals> voices;
+  std::unique_ptr<SynthesisEngine> tts;
+  std::map<std::string,VoiceConditioning> voices;
+#ifdef MAZZLE_CHATTERBOX_VULKAN
+  VoiceConditioning defaultConditioning;
+  std::string defaultVoiceKey;
+#else
   bool runtimeLoaded = false;
+#endif
+  const auto defaultVoice = assets / "model/default_voice.wav";
+  auto progress = [&](const std::string& phase) {
+      std::lock_guard lock(mutex);
+      warmupPhase = phase;
+  };
   for(;;){
    std::shared_ptr<Job> job;bool stream=false;
    {std::unique_lock lock(mutex);cv.wait(lock,[&]{return stopping||warmupPending||!queue.empty()||audioWake.load();});if(stopping)break;audioWake=false;refreshFull();if(!warmupPending&&queue.empty())continue;if(warmupPending){warmupPending=false;job=std::make_shared<Job>();job->id=0;}else{job=queue.front();queue.pop_front();}if(job->cancelled)continue;job->state="preparing";stream=job->id==0?preferredStream:job->streaming;}
@@ -196,6 +224,14 @@ struct SpeechService::Impl {
      synthesisCancelled=&warmupCancelled;
      auto start=GetTickCount64();
      CheckDecoderAssets(assets,stream);
+#ifdef MAZZLE_CHATTERBOX_VULKAN
+     tts=std::make_unique<SynthesisEngine>(assets);
+     {std::lock_guard lock(mutex);modelLoadMs=double(GetTickCount64()-start);modelVariant="turbo";state="warming";}
+     progress("Vulkan reference voice");
+     defaultConditioning=tts->prepare_voice(defaultVoice);
+     defaultVoiceKey=VoiceKey(defaultVoice,std::filesystem::file_size(defaultVoice));
+     tts->warmup(defaultConditioning,stream,progress);
+#else
      if (!runtimeLoaded) {
          LoadInferenceRuntime(assets);
          runtimeLoaded = true;
@@ -204,13 +240,13 @@ struct SpeechService::Impl {
      {std::lock_guard lock(mutex);modelLoadMs=double(GetTickCount64()-start);modelVariant=tts->manifest().variant;}
 #ifdef MAZZLE_CHATTERBOX_CUDA
      {std::lock_guard lock(mutex);state="warming";warmupPhase="reference voice";}
-     const auto defaultVoice=assets/"model/default_voice.wav";
      const auto reference=chatterbox::read_wav_mono(defaultVoice.string());
      if(reference.samples.empty()||reference.samples.size()>size_t(reference.sample_rate)*30)
        throw std::runtime_error("Bundled reference voice must contain at most 30 seconds of audio");
      tts->prepare_conditionals(reference);
      voices[VoiceKey(defaultVoice,std::filesystem::file_size(defaultVoice))]=tts->conditionals();
-     tts->warmup_inference([&](const std::string& phase){std::lock_guard lock(mutex);warmupPhase=phase;},stream);
+     tts->warmup_inference(progress,stream);
+#endif
 #endif
      CheckSynthesisCancelled();
      {std::lock_guard lock(mutex);state="ready";warmupPhase="complete";warmupMs=double(GetTickCount64()-start);decoderMode=stream?"stream":"full";}
@@ -223,19 +259,43 @@ struct SpeechService::Impl {
       {std::lock_guard lock(mutex);state="warming";warmupPhase="switching decoder";}
       // Mode preparation belongs to the service, not to a cancellable utterance.
       synthesisCancelled=&warmupCancelled;
-      tts->warmup_inference([&](const std::string& phase){std::lock_guard lock(mutex);warmupPhase=phase;},stream);
+#ifdef MAZZLE_CHATTERBOX_VULKAN
+      tts->warmup(defaultConditioning,stream,progress);
+#else
+      tts->warmup_inference(progress,stream);
+#endif
       {std::lock_guard lock(mutex);decoderPrepareMs=double(GetTickCount64()-start);decoderMode=mode;state="ready";warmupPhase="complete";}
       synthesisCancelled=&job->cancelled;
     }
     if(job->id==0){synthesisCancelled=nullptr;continue;}
     CheckSynthesisCancelled();
     auto voice=job->request.value("voice",std::string{});
-    auto voicePath=voice.empty()?assets/"model/default_voice.wav":std::filesystem::u8path(voice);
+    auto voicePath=voice.empty()?defaultVoice:std::filesystem::u8path(voice);
     if(!voicePath.is_absolute())throw std::runtime_error("voice must be an absolute WAV path");
     std::error_code ec;auto size=std::filesystem::file_size(voicePath,ec);
     if(ec||size>16*1024*1024)throw std::runtime_error("Reference WAV is missing or exceeds 16 MiB");
     auto voiceKey=VoiceKey(voicePath,size);
     auto cached=voices.find(voiceKey);
+#ifdef MAZZLE_CHATTERBOX_VULKAN
+    const VoiceConditioning* conditioning = &defaultConditioning;
+    if (voicePath == defaultVoice) {
+        if (voiceKey != defaultVoiceKey) {
+            defaultConditioning = tts->prepare_voice(defaultVoice);
+            defaultVoiceKey = voiceKey;
+        }
+    } else {
+        if (cached == voices.end()) {
+            auto prepared = tts->prepare_voice(voicePath);
+            if (voices.size() >= 3) voices.erase(voices.begin());
+            cached = voices.emplace(voiceKey, std::move(prepared)).first;
+        }
+        conditioning = &cached->second;
+    }
+    auto generate = [&](const std::string& text, const chatterbox::GenerationOptions& options) {
+        return tts->generate(text, options, *conditioning);
+    };
+    constexpr bool turbo = true;
+#else
     if(cached!=voices.end())tts->prepare_conditionals(cached->second);
     else {
     auto reference=chatterbox::read_wav_mono(voicePath.string());
@@ -244,10 +304,14 @@ struct SpeechService::Impl {
     if(voices.size()>=4)voices.erase(voices.begin());
     voices.emplace(voiceKey,tts->conditionals());
     }
+    auto generate = [&](const std::string& text, const chatterbox::GenerationOptions& options) {
+        return tts->generate(text, options);
+    };
+    const bool turbo = tts->manifest().variant == "turbo";
+#endif
     CheckSynthesisCancelled();
     {std::lock_guard lock(mutex);job->state="synthesizing";}
     chatterbox::GenerationOptions options;
-    bool turbo=tts->manifest().variant=="turbo";
     if(turbo){options.top_k=1000;options.top_p=0.95f;options.min_p=0;}
     options.max_new_tokens=job->request.value("max_tokens",400);
     options.temperature=job->request.value("temperature",0.8f);
@@ -256,9 +320,9 @@ struct SpeechService::Impl {
     if(turbo&&(options.cfg_weight!=0||options.exaggeration!=0))throw std::runtime_error("Turbo requires cfg_weight=0 and exaggeration=0");
     options.seed=job->request.value("seed",uint64_t(0));
     if(job->request.value("stream",false)){
-     CheckSynthesisCancelled();runStreaming(job,*tts,options);synthesisCancelled=nullptr;continue;
+     CheckSynthesisCancelled();runStreaming(job,generate,options);synthesisCancelled=nullptr;continue;
     }
-    auto start=GetTickCount64();auto audio=tts->generate(job->request.at("text").get<std::string>(),options);
+    auto start=GetTickCount64();auto audio=generate(job->request.at("text").get<std::string>(),options);
     CheckSynthesisCancelled();
     if(audio.samples.empty()||audio.samples.size()>size_t(audio.sample_rate)*60)throw std::runtime_error("Invalid generated audio duration");
     for(auto sample:audio.samples)if(!std::isfinite(sample))throw std::runtime_error("Non-finite generated audio");
