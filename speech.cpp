@@ -44,10 +44,25 @@ void LoadCudaRuntime(const std::filesystem::path& assets) {
 constexpr char BackendName[] = "onnx-cpu-language-directml-decoder";
 #endif
 void Check(HRESULT hr){if(FAILED(hr))throw std::runtime_error("Windows audio error: "+std::to_string(uint32_t(hr)));}
+struct FullAudio : IXAudio2VoiceCallback {
+ std::vector<float> pcm;IXAudio2SourceVoice* source=nullptr;bool started=false;
+ std::atomic_bool ended=false;std::atomic<HRESULT> error=S_OK;
+ std::atomic_bool* wake;std::condition_variable* cv;
+ FullAudio(std::atomic_bool& w,std::condition_variable& c):wake(&w),cv(&c){}
+ ~FullAudio(){if(source)source->DestroyVoice();}
+ void signal(){*wake=true;cv->notify_all();}
+ void __stdcall OnBufferEnd(void*) override {ended=true;signal();}
+ void __stdcall OnVoiceError(void*,HRESULT code) override {error=code;signal();}
+ void __stdcall OnVoiceProcessingPassStart(UINT32) override {}
+ void __stdcall OnVoiceProcessingPassEnd() override {}
+ void __stdcall OnStreamEnd() override {}
+ void __stdcall OnBufferStart(void*) override {}
+ void __stdcall OnLoopEnd(void*) override {}
+};
 struct Job {
  bool streaming=false,finished=false,starved=false;uint64_t revision=0;double firstAudioMs=0;Json cues=Json::array();std::vector<size_t> cueEnds;
  uint64_t id; Json request; std::atomic_bool cancelled=false; bool paused=false;
- std::filesystem::path audioPath; Json visemes;
+ std::filesystem::path audioPath; Json visemes;std::unique_ptr<FullAudio> full;
  ~Job(){if(!audioPath.empty()){std::error_code ec;std::filesystem::remove(audioPath,ec);auto header=audioPath;header+=".json";std::filesystem::remove(header,ec);header+=".tmp";std::filesystem::remove(header,ec);}}
  std::string state="queued",error; double position=0,duration=0,generationMs=0; uint64_t samples=0;
 };
@@ -61,10 +76,12 @@ struct SpeechService::Impl {
  std::mutex mutex; std::condition_variable cv;
  std::deque<std::shared_ptr<Job>> queue;
  std::map<uint64_t,std::shared_ptr<Job>> jobs;
+ ComPtr<IXAudio2> fullEngine;IXAudio2MasteringVoice* fullMaster=nullptr;uint64_t playbackOwner=0;bool fullEngineRunning=false;std::atomic_bool audioWake=false;
  std::thread worker; bool stopping=false,warmupPending=true,preferredStream=false; uint64_t next=1;
  std::string state="idle",detail,modelVariant,warmupPhase; double warmupMs=0,modelLoadMs=0,decoderPrepareMs=0;std::string decoderMode; std::atomic_bool warmupCancelled=false;
  Impl(std::filesystem::path path,std::filesystem::path d):assets(std::move(path)),data(std::move(d)){if(data.empty())data=std::filesystem::temp_directory_path()/"MazzleChatterbox";std::filesystem::create_directories(data/"audio");{std::ifstream settings(data/"runtime.json");if(settings){auto config=Json::parse(settings,nullptr,false);if(config.is_object()&&config.contains("stream")&&config["stream"].is_boolean())preferredStream=config["stream"].get<bool>();}}worker=std::thread([this]{run();});}
- ~Impl(){ {std::lock_guard lock(mutex);stopping=true;warmupCancelled=true;for(auto&[id,j]:jobs)j->cancelled=true;}cv.notify_all();worker.join();}
+ ~Impl(){ {std::lock_guard lock(mutex);stopping=true;warmupCancelled=true;for(auto&[id,j]:jobs)j->cancelled=true;refreshFull();}cv.notify_all();worker.join();jobs.clear();queue.clear();if(fullMaster)fullMaster->DestroyVoice();fullEngine.Reset();}
+ #include "full_audio.inl"
  #include "streaming.inl"
  void run(){
   HRESULT com=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
@@ -75,7 +92,7 @@ struct SpeechService::Impl {
 #endif
   for(;;){
    std::shared_ptr<Job> job;bool stream=false;
-   {std::unique_lock lock(mutex);cv.wait(lock,[&]{return stopping||warmupPending||!queue.empty();});if(stopping)break;if(warmupPending){warmupPending=false;job=std::make_shared<Job>();job->id=0;}else{job=queue.front();queue.pop_front();}if(job->cancelled)continue;job->state="preparing";stream=job->id==0?preferredStream:job->streaming;}
+   {std::unique_lock lock(mutex);cv.wait(lock,[&]{return stopping||warmupPending||!queue.empty()||audioWake.load();});if(stopping)break;audioWake=false;refreshFull();if(!warmupPending&&queue.empty())continue;if(warmupPending){warmupPending=false;job=std::make_shared<Job>();job->id=0;}else{job=queue.front();queue.pop_front();}if(job->cancelled)continue;job->state="preparing";stream=job->id==0?preferredStream:job->streaming;}
    synthesisCancelled=&job->cancelled;
    try {
     if(!tts){
@@ -142,7 +159,9 @@ struct SpeechService::Impl {
     options.cfg_weight=job->request.value("cfg_weight",turbo?0.0f:0.5f);
     if(turbo&&(options.cfg_weight!=0||options.exaggeration!=0))throw std::runtime_error("Turbo requires cfg_weight=0 and exaggeration=0");
     options.seed=job->request.value("seed",uint64_t(0));
-    if(job->request.value("stream",false)){runStreaming(job,*tts,options);synthesisCancelled=nullptr;continue;}
+    if(job->request.value("stream",false)){
+     CheckSynthesisCancelled();runStreaming(job,*tts,options);synthesisCancelled=nullptr;continue;
+    }
     auto start=GetTickCount64();auto audio=tts->generate(job->request.at("text").get<std::string>(),options);
     CheckSynthesisCancelled();
     if(audio.samples.empty()||audio.samples.size()>size_t(audio.sample_rate)*60)throw std::runtime_error("Invalid generated audio duration");
@@ -152,36 +171,8 @@ struct SpeechService::Impl {
      auto path=data/"audio"/(std::to_string(GetCurrentProcessId())+"-"+std::to_string(job->id)+".wav");
      job->audioPath=path;WriteWave(path,audio.samples,audio.sample_rate);
      if(job->request.value("lip_sync",std::string{})=="OVR2Viseme")job->visemes=AnalyzeVisemes(audio.samples,audio.sample_rate,assets);
-     std::unique_lock lock(mutex);job->state="ready";cv.wait(lock,[&]{return stopping||job->cancelled||!job->paused;});
-     if(stopping||job->cancelled)throw std::runtime_error("Speech cancelled before playback");
     }
-    ComPtr<IXAudio2> engine; Check(XAudio2Create(&engine,0,XAUDIO2_DEFAULT_PROCESSOR));
-    IXAudio2MasteringVoice* master=nullptr;Check(engine->CreateMasteringVoice(&master));
-    IXAudio2SourceVoice* source=nullptr;
-    try {
-     WAVEFORMATEX format{};format.wFormatTag=WAVE_FORMAT_IEEE_FLOAT;format.nChannels=1;format.nSamplesPerSec=audio.sample_rate;format.wBitsPerSample=32;format.nBlockAlign=4;format.nAvgBytesPerSec=audio.sample_rate*4;
-     Check(engine->CreateSourceVoice(&source,&format));
-     Check(source->SetVolume(job->request.value("volume",1.0f)));
-     XAUDIO2_BUFFER buffer{};buffer.Flags=XAUDIO2_END_OF_STREAM;buffer.AudioBytes=UINT32(audio.samples.size()*sizeof(float));buffer.pAudioData=reinterpret_cast<BYTE const*>(audio.samples.data());Check(source->SubmitSourceBuffer(&buffer));
-     bool playing=false;
-     for(;;){
-      bool quit=false;
-      {std::lock_guard lock(mutex);
-       if(job->cancelled||stopping){source->Stop();job->state="cancelled";quit=true;}
-       else {
-        if(job->paused&&playing){Check(source->Stop());playing=false;}
-        if(!job->paused&&!playing){Check(source->Start());playing=true;}
-        XAUDIO2_VOICE_STATE snapshot{};source->GetState(&snapshot);
-        job->position=std::min(job->duration,double(snapshot.SamplesPlayed)/audio.sample_rate);
-        job->state=job->paused?"paused":"playing";
-        if(!snapshot.BuffersQueued){job->state="completed";job->position=job->duration;quit=true;}
-       }
-      }
-      if(quit)break;
-      std::unique_lock lock(mutex);cv.wait_for(lock,std::chrono::milliseconds(10));
-     }
-    }catch(...){if(source)source->DestroyVoice();master->DestroyVoice();throw;}
-    source->DestroyVoice();master->DestroyVoice();
+    prepareFull(job,std::move(audio.samples),audio.sample_rate);
    }catch(std::exception const&e){std::lock_guard lock(mutex);job->state=job->cancelled?"cancelled":"failed";if(!job->cancelled)job->error=e.what();if(state!="ready"){tts.reset();voices.clear();decoderMode.clear();state="failed";detail=e.what();}}
    synthesisCancelled=nullptr;
   }
@@ -202,13 +193,13 @@ uint64_t SpeechService::speak(Json const&r){
  if(r.contains("await_start")&&!r["await_start"].is_boolean())throw std::runtime_error("await_start must be boolean");
  if(r.contains("lip_sync")&&(!r["lip_sync"].is_string()||(r["lip_sync"]!="Audio2Face"&&r["lip_sync"]!="OVR2Viseme")))throw std::runtime_error("Invalid lip_sync");
  std::lock_guard lock(impl->mutex);
- size_t active=0;for(auto const&[id,j]:impl->jobs)if(!Terminal(j->state))++active;
+ impl->refreshFull();size_t active=0;for(auto const&[id,j]:impl->jobs)if(!Terminal(j->state))++active;
  if(active>=4)throw std::runtime_error("Speech queue full (four outstanding requests)");
  while(impl->jobs.size()>=32){auto it=std::find_if(impl->jobs.begin(),impl->jobs.end(),[](auto const&p){return Terminal(p.second->state);});if(it==impl->jobs.end())break;impl->jobs.erase(it);}
  auto job=std::make_shared<Job>();job->id=impl->next++;job->request=r;job->streaming=r.value("stream",false);job->paused=r.value("await_start",false);impl->jobs[job->id]=job;impl->queue.push_back(job);impl->cv.notify_all();return job->id;
 }
 Json SpeechService::poll(uint64_t id,uint64_t afterRevision){
- std::lock_guard lock(impl->mutex);auto it=impl->jobs.find(id);if(it==impl->jobs.end())return {{"id",id},{"state","missing"}};
+ std::lock_guard lock(impl->mutex);impl->refreshFull();auto it=impl->jobs.find(id);if(it==impl->jobs.end())return {{"id",id},{"state","missing"}};
  auto&j=*it->second;
  if(afterRevision>j.revision)throw std::runtime_error("Poll revision exceeds request revision");
  Json cues=Json::array();
@@ -217,7 +208,7 @@ Json SpeechService::poll(uint64_t id,uint64_t afterRevision){
  return {{"id",id},{"state",j.state},{"detail",j.error},{"position",j.position},{"duration",j.duration},{"samples",j.samples},{"generation_ms",j.generationMs},{"streaming",j.streaming},{"lip_sync",j.request.value("lip_sync",std::string{})},{"stream_identity",std::to_string(GetCurrentProcessId())+":"+std::to_string(j.id)},{"finished",j.finished},{"starved",j.starved},{"revision",j.revision},{"first_audio_ms",j.firstAudioMs},{"cue_count",j.cues.size()},{"cues",std::move(cues)},{"audio_path",j.state=="ready"||j.state=="playing"||j.state=="paused"||j.state=="completed"?j.audioPath.string():std::string{}}};
 }
 SpeechService::Clock SpeechService::clock(uint64_t id){
- std::lock_guard lock(impl->mutex);auto it=impl->jobs.find(id);if(it==impl->jobs.end())throw std::runtime_error("Speech request was released");
+ std::lock_guard lock(impl->mutex);impl->refreshFull();auto it=impl->jobs.find(id);if(it==impl->jobs.end())throw std::runtime_error("Speech request was released");
  auto&j=*it->second;return {j.position,j.state,j.starved};
 }
 void SpeechService::configure(bool stream){
@@ -228,10 +219,10 @@ void SpeechService::configure(bool stream){
  if(!MoveFileExW(temporary.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING))throw std::runtime_error("Cannot replace decoder preference");
  impl->preferredStream=stream;impl->warmupPending=true;impl->cv.notify_all();
 }
-Json SpeechService::status(){std::lock_guard lock(impl->mutex);size_t outstanding=0;for(auto const&[id,j]:impl->jobs)if(!Terminal(j->state))++outstanding;return {{"api_version",4},{"state",impl->state},{"detail",impl->detail},{"backend",BackendName},{"variant",impl->modelVariant},{"threads",2},{"warmup_ms",impl->warmupMs},{"model_load_ms",impl->modelLoadMs},{"warmup_phase",impl->warmupPhase},{"decoder_mode",impl->decoderMode},{"preferred_stream",impl->preferredStream},{"decoder_prepare_ms",impl->decoderPrepareMs},{"outstanding",outstanding}};}
-void SpeechService::cancel(uint64_t id){std::lock_guard lock(impl->mutex);auto it=impl->jobs.find(id);if(it!=impl->jobs.end()&&!Terminal(it->second->state)){it->second->cancelled=true;if(it->second->state=="queued")it->second->state="cancelled";}impl->queue.erase(std::remove_if(impl->queue.begin(),impl->queue.end(),[](auto const&j){return j->cancelled.load();}),impl->queue.end());impl->cv.notify_all();}
-void SpeechService::pause(uint64_t id,bool value){std::lock_guard lock(impl->mutex);auto it=impl->jobs.find(id);if(it==impl->jobs.end()||Terminal(it->second->state))throw std::runtime_error("No active speech request");it->second->paused=value;impl->cv.notify_all();}
-void SpeechService::reset(){std::lock_guard lock(impl->mutex);for(auto&[id,j]:impl->jobs)j->cancelled=true;impl->queue.clear();impl->jobs.clear();impl->cv.notify_all();}
+Json SpeechService::status(){std::lock_guard lock(impl->mutex);impl->refreshFull();size_t outstanding=0;for(auto const&[id,j]:impl->jobs)if(!Terminal(j->state))++outstanding;return {{"api_version",4},{"full_line_lookahead",true},{"state",impl->state},{"detail",impl->detail},{"backend",BackendName},{"variant",impl->modelVariant},{"threads",2},{"warmup_ms",impl->warmupMs},{"model_load_ms",impl->modelLoadMs},{"warmup_phase",impl->warmupPhase},{"decoder_mode",impl->decoderMode},{"preferred_stream",impl->preferredStream},{"decoder_prepare_ms",impl->decoderPrepareMs},{"outstanding",outstanding}};}
+void SpeechService::cancel(uint64_t id){std::lock_guard lock(impl->mutex);impl->refreshFull();auto it=impl->jobs.find(id);if(it!=impl->jobs.end()&&!Terminal(it->second->state)){it->second->cancelled=true;if(it->second->state=="queued")it->second->state="cancelled";}impl->queue.erase(std::remove_if(impl->queue.begin(),impl->queue.end(),[](auto const&j){return j->cancelled.load();}),impl->queue.end());impl->refreshFull();impl->cv.notify_all();}
+void SpeechService::pause(uint64_t id,bool value){std::lock_guard lock(impl->mutex);impl->refreshFull();auto it=impl->jobs.find(id);if(it==impl->jobs.end()||Terminal(it->second->state))throw std::runtime_error("No active speech request");it->second->paused=value;impl->refreshFull();impl->cv.notify_all();}
+void SpeechService::reset(){std::lock_guard lock(impl->mutex);for(auto&[id,j]:impl->jobs)j->cancelled=true;impl->refreshFull();impl->queue.clear();impl->jobs.clear();impl->cv.notify_all();}
 
-Json SpeechService::timeline(uint64_t id){std::lock_guard lock(impl->mutex);auto it=impl->jobs.find(id);if(it==impl->jobs.end()||(it->second->state!="ready"&&it->second->state!="playing"&&it->second->state!="paused"&&it->second->state!="completed")||it->second->visemes.is_null())throw std::runtime_error("Viseme timing is not ready");return it->second->visemes;}
+Json SpeechService::timeline(uint64_t id){std::lock_guard lock(impl->mutex);impl->refreshFull();auto it=impl->jobs.find(id);if(it==impl->jobs.end()||(it->second->state!="ready"&&it->second->state!="playing"&&it->second->state!="paused"&&it->second->state!="completed")||it->second->visemes.is_null())throw std::runtime_error("Viseme timing is not ready");return it->second->visemes;}
 void SpeechService::release(uint64_t id){cancel(id);std::lock_guard lock(impl->mutex);impl->jobs.erase(id);}

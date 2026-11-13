@@ -41,6 +41,7 @@ void runStreaming(std::shared_ptr<Job> const& job, chatterbox::ChatterboxTTS& tt
             for (;;) {
                 std::unique_lock lock(mutex);
                 if (stopping || job->cancelled) { job->state="cancelled"; break; }
+                if (audioWake.exchange(false)) refreshFull();
                 XAUDIO2_VOICE_STATE snapshot{};source->GetState(&snapshot);
                 while (retained.size() > snapshot.BuffersQueued) retained.pop_front();
                 while (!pending.empty() && retained.size() < 32) {
@@ -51,8 +52,11 @@ void runStreaming(std::shared_ptr<Job> const& job, chatterbox::ChatterboxTTS& tt
                     Check(source->SubmitSourceBuffer(&buffer));retained.push_back(chunk);
                 }
                 if (job->paused && playing) { Check(source->Stop());playing=false; }
-                if (!job->paused && !playing && !retained.empty() && job->state!="synthesizing") {
-                    Check(source->Start());playing=true;
+                if (!job->paused && !playing && !retained.empty() && job->state!="synthesizing"
+                    && (playbackOwner==0 || playbackOwner==job->id)) {
+                    Check(source->Start());
+                    playbackOwner=job->id;
+                    playing=true;
                     if (!job->firstAudioMs) job->firstAudioMs=double(GetTickCount64()-started);
                 }
                 source->GetState(&snapshot);
@@ -72,6 +76,11 @@ void runStreaming(std::shared_ptr<Job> const& job, chatterbox::ChatterboxTTS& tt
         if (source) source->DestroyVoice();
         if (master) master->DestroyVoice();
         engine.Reset();
+        {
+            std::lock_guard lock(mutex);
+            if (playbackOwner==job->id) playbackOwner=0;
+            refreshFull();
+        }
         if (SUCCEEDED(com)) CoUninitialize();
     });
     std::exception_ptr generationError;
