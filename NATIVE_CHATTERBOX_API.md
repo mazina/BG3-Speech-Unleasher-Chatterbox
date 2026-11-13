@@ -1,0 +1,81 @@
+# Native Chatterbox API
+
+`Mazzle_Chatterbox.dll` adds `Ext.Chatterbox` to the client Lua VM. Requires NativeModLoader and a Script Extender ABI accepted by its instruction resolver. It runs the English Chatterbox Turbo ONNX model in-process and sends mono audio directly to the default Windows output device through XAudio2. No Python process or speech server is used.
+
+## Example
+
+```lua
+local id, err = Ext.Chatterbox.Speak(Ext.Json.Stringify({
+    text = "Hello. This voice is generated locally.",
+    volume = 0.7,
+    -- voice = "D:/Voices/reference.wav", -- optional absolute reference WAV
+}))
+if not id then error(err) end
+-- Poll from your existing runtime owner; never block the game thread.
+local result = Ext.Json.Parse(Ext.Chatterbox.Poll(id))
+```
+
+## Functions
+
+| Function | Contract |
+|---|---|
+| `Speak(requestJSON)` | Returns a positive request ID, or `nil, error`. Accepts at most four outstanding requests. Requests synthesize and play sequentially. |
+| `Poll(id, afterRevision=0)` | Returns JSON with `id`, `state`, `detail`, `position`, `duration`, `samples`, and `generation_ms`. States: `queued`, `preparing`, `synthesizing`, `ready`, `playing`, `paused`, `completed`, `cancelled`, `failed`, `missing`. Polling does not consume results. With an acknowledged chunk revision, `cues` contains only subsequent cues; omit/pass zero for the full history. `cue_count` is cumulative, and `lip_sync` reports the actual request selection. Retains at most 32 recent requests; oldest terminal results are evicted. |
+| `Clock(id)` | Returns `position_seconds, state, starved` directly, or `nil, error`; no JSON or cue serialization. |
+| `Configure(stream)` | Boolean persistent preferred mode. Asynchronously prepares its decoder after active playback and releases the unused decoder. Queued requests retain their captured modes. Returns no values, or `nil, error`. |
+| `Status()` | Returns JSON with model `state` (`idle`, `loading`, `warming`, `ready`, `failed`), `detail`, `backend`, `threads`, `warmup_ms`, `model_load_ms`, `warmup_phase`, `decoder_mode` (`full`/`stream`, empty before preparation), `preferred_stream`, `decoder_prepare_ms` (last switch), and `outstanding`. CUDA readiness follows reference preparation and representative language/decoder inference warmup. `warmup_ms` includes model loading and inference warmup; `model_load_ms` isolates shared model loading; decoder loading is included in preparation/warmup. `warmup_phase` reports progress. Requests queue during warmup. First installation can take several minutes to populate the CUDA compilation cache. Warmup is silent and does not guarantee all possible text lengths or new reference voices are already cached. |
+| `Cancel(id)` | Cancels queued work or signals active work. Stops full-line playback immediately; streaming observes its existing cancellation signal. Synthesis cancellation is checked between ONNX calls; a currently executing call or model construction may finish first. No cancelled output is subsequently played. Unknown IDs are ignored. |
+| `Pause(id)` / `Resume(id)` | Pause/resume an active request. Pausing before playback holds the completed audio until resumed. Returns `nil, error` for missing or terminal requests. |
+| `StopAll()` | Cancels active and queued work and forgets all request IDs. The warmed model and up to four reference-voice conditionings remain reusable. |
+
+All API failures return `nil, error`; successful control functions return no values. IDs are process-monotonic, not reused on Lua reset.
+
+`Speak` options:
+
+| Field | Contract/default |
+|---|---|
+| `text` | Required UTF-8 string, 1â€“2000 bytes, no embedded NUL. English Turbo model. |
+| `voice` | Optional absolute PCM WAV path, at most 16 MiB and 30 seconds. Omit to use the model bundle's reference voice. |
+| `volume` | 0â€“1, default 1. Per-request source volume; does not alter system volume. |
+| `max_tokens` | Integer 1â€“1000, default 400. Bounds synthesis length; reaching the limit without an end token fails without playing audio. |
+| `temperature` | 0.05â€“2, default 0.8. |
+| `exaggeration` | 0â€“1, default 0.5. |
+| `cfg_weight` | 0â€“1, default 0.5. |
+| `seed` | Integer 0â€“4294967295, default 0. |
+
+`position` and `duration` are seconds. Position comes from XAudio2's processed-sample counter, sampled by native playback, and stops during pause; it is not elapsed synthesis time. Device/output latency is not subtracted. This plugin does not spatialize sound, apply BG3 mixer volume, or animate faces. Audio2Face can remain installed alongside it, but this API does not automatically submit facial inference.
+
+The plugin cancels external audio on client Lua shutdown, reinitialization, `UnloadLevel`, and `Disconnect`. Native workers never call Lua or access BG3 entities. Consumer cancellation remains appropriate for replaced dialogue or other feature-specific ownership changes.
+
+The standalone CUDA build uses FP16 language and waveform models on CUDA device zero, with CPU reference encoding and two CPU inference threads. Warmup exercises prefill lengths 32, 128, 256, and 512, single-token decoding through attention length 1025, and waveform decoding for 8, 32, 64, 128, 256, 400, and 1000 generated tokens. The older CPU/DirectML build retains its original backend.
+
+Assets and the pinned ONNX Runtime dependency live under `NativeMods/MazzleChatterboxCuda` for CUDA (`NativeMods/MazzleChatterbox` for the CPU/DirectML build). The plugin owns its resolver; no Camera Unleasher or custom Script Extender build is required. Its client initialization hook preserves the existing Audio2Face callback and rejects unknown hooks. The native DLL is process-lifetime; updates require BG3 to be closed. Diagnostics are written to `Script Extender/MazzleNativeChatterbox.log` under the game's LocalAppData directory.
+
+## Speech-replacement integration (API version 2)
+
+`Status().api_version` is 3 (including the version 2 APIs). These additions preserve direct-play `Speak` behavior when `await_start` is omitted.
+
+| API | Contract |
+|---|---|
+| `Speak({..., await_start=true, lip_sync="Audio2Face" or "OVR2Viseme"})` | Generates audio but holds it silently in `ready` until `Resume(id)`. `Poll(id).audio_path` exposes its retained PCM16 WAV once ready. OVR requests additionally compute timing using the bundled CPU SDK. |
+| `Timeline(id)` | Returns the completed OVR timeline JSON (`version=1`, `mapping=sapi-22`, `ovr_viseme` labels, milliseconds), or `nil, error` if unavailable. Read separately from ordinary clock polls. |
+| `Release(id)` | Cancels and releases a request. Its temporary analysis WAV is removed after the worker relinquishes it. Terminal eviction/reset also releases files. Consumers must finish/cancel facial inference before releasing analysis audio. |
+| `InstallVoice(voiceID, audioBytes)` | Asynchronously decodes a WAV/OGG/supported BG3 WEM into a persistent PCM16 voice reference. Returns an integer setup ID. IDs permit lowercase ASCII letters, digits, hyphen and underscore, 1–100 characters. Audio is limited to 16 MiB and 30 seconds. At most four setup jobs may be outstanding. |
+| `PollVoice(setupID)` | Returns JSON with `state` (`queued`, `decoding`, `ready`, `failed`, `cancelled`, `missing`), `voice`, `path`, and `detail`. Retains up to 32 setup receipts. |
+| `Voices()` | Returns JSON mapping installed voice IDs to absolute reference WAV paths. |
+| `CancelVoiceSetup()` | Cancels queued/current setup publication; completed references remain. |
+
+Voice conversion runs on a separate worker and never accesses BG3/SE from that worker. The Lua caller supplies bytes from the game's Data filesystem. References are published atomically under LocalAppData's Script Extender `Mazzle_Lib/ScriptExtender/chatterbox/voices`; they persist across game launches. Generated analysis WAVs use its `audio` directory and are transient. The standalone runtime includes its own `packed_codebooks.bin`, WEM decoder and `ovrlipsync` dependencies; it requires no AILFIRA paths, Python, extraction service, or Hub.
+
+MazzleLib owns head preparation and facial inference, then resumes the native audio and samples its real playback clock. Direct native `Speak` calls without that coordinator still do not animate a face automatically.
+
+## Incremental streaming (API version 4)
+
+`Speak` accepts optional boolean `stream` (default false). Streaming retains one autoregressive sequence for the entire text and decodes growing speech-token prefixes. It does not split text. Each hop advances 25 speech tokens, with 3 lookahead tokens, 8 cached mel frames, and 3840 cached source/waveform samples with Hamming overlap. The end token flushes the final tail. `max_tokens` applies to the whole utterance; exceeding it fails and stops any partial playback.
+
+Streaming buffers at least 1.8 seconds before becoming ready, or the complete shorter utterance. `await_start=true` then holds audio in `ready` while the consumer prepares its face. `Poll` adds `streaming`, `stream_identity`, `revision` (published chunks), `finished` (synthesis finished), `starved`, `first_audio_ms`, and cumulative `cues` (`ovr:` labels, `value`, `start_sample`, `end_sample` at 48000 Hz). Sample count/duration grow. `generation_ms` is finalized at synthesis completion. Position remains the continuous XAudio2 processed-sample counter.
+
+Streaming `audio_path` is mono PCM16 at 48000 Hz. Its `.json` sidecar atomically publishes matching `identity`, committed `samples`, and `finished` for Audio2Face `InferStream`. Consumers must read only committed samples and finish/cancel facial inference before `Release`. Release/reset/eviction remove PCM and metadata after worker ownership ends. `Timeline` remains the nonstreaming API; streaming timing is in `Poll.cues`.
+
+Streaming requires `model/onnx/stream_decoder.onnx` and `stream_decoder_final.onnx`. These composed graphs retain the existing flow/vocoder computations and keep intermediate mel/source caches on the GPU. Reference tensors are uploaded once per utterance. Graphs use FP16 internally with float32 API boundaries. Only the selected decoder path is loaded and warmed. Full processing remains available without the streaming graphs. Streaming still evaluates growing token prefixes; context is preserved. Native preferences are stored in `runtime.json` in the Chatterbox user data directory, with full processing as the initial default. No Python, WSL, AILFIRA or Hub is used at runtime.
+
