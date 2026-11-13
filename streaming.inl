@@ -1,4 +1,5 @@
-void runStreaming(std::shared_ptr<Job> const& job, chatterbox::ChatterboxTTS& tts,
+template<class Generate>
+void runStreaming(std::shared_ptr<Job> const& job, Generate&& generate,
                   chatterbox::GenerationOptions options) {
     struct Chunk { std::vector<int16_t> pcm; };
     std::deque<std::shared_ptr<Chunk>> pending;
@@ -121,7 +122,8 @@ void runStreaming(std::shared_ptr<Job> const& job, chatterbox::ChatterboxTTS& tt
               if (final) {generationDone=true;job->finished=true;job->generationMs=double(GetTickCount64()-started);} }
             cv.notify_all();
         };
-        tts.generate(job->request.at("text").get<std::string>(),options);
+        generate(job->request.at("text").get<std::string>(),options);
+        if (!generationDone) throw std::runtime_error("Streaming decoder omitted the final audio buffer");
     } catch (...) { generationError=std::current_exception();failedGeneration=!job->cancelled;job->cancelled=true;cv.notify_all(); }
     playback.join();
     if (playbackError) {job->cancelled=false;std::rethrow_exception(playbackError);}

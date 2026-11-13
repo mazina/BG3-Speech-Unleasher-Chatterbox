@@ -2,7 +2,9 @@
 
 Requires SE native API 1.0 (introduced in commit `43ee0399`). Client bindings use native Lua lifecycle callbacks and are recreated after Lua resets; no initializer hook chaining is used.
 
-`Mazzle_Chatterbox.dll` adds `Ext.Chatterbox` to the client Lua VM. Requires NativeModLoader and a Script Extender ABI accepted by its instruction resolver. It runs the English Chatterbox Turbo ONNX model in-process and sends mono audio directly to the default Windows output device through XAudio2. No Python process or speech server is used.
+Vulkan is the default provider for the SE v34 version. Its `Status().backend` is `ggml-vulkan-language-vulkan-decoder`; CUDA and DirectML are alternate builds, not automatic fallbacks.
+
+`Mazzle_Chatterbox.dll` adds `Ext.Chatterbox` to the client Lua VM. Requires NativeModLoader and a Script Extender ABI accepted by its instruction resolver. It runs English Chatterbox Turbo in-process and sends mono audio directly to the default Windows output device through XAudio2. No Python process or speech server is used.
 
 ## Example
 
@@ -24,9 +26,9 @@ local result = Ext.Json.Parse(Ext.Chatterbox.Poll(id))
 | `Speak(requestJSON)` | Returns a positive request ID, or `nil, error`. Accepts at most four outstanding requests. Requests synthesize and play sequentially. |
 | `Poll(id, afterRevision=0)` | Returns JSON with `id`, `state`, `detail`, `position`, `duration`, `samples`, and `generation_ms`. States: `queued`, `preparing`, `synthesizing`, `ready`, `playing`, `paused`, `completed`, `cancelled`, `failed`, `missing`. Polling does not consume results. With an acknowledged chunk revision, `cues` contains only subsequent cues; omit/pass zero for the full history. `cue_count` is cumulative, and `lip_sync` reports the actual request selection. Retains at most 32 recent requests; oldest terminal results are evicted. |
 | `Clock(id)` | Returns `position_seconds, state, starved` directly, or `nil, error`; no JSON or cue serialization. |
-| `Configure(stream)` | Boolean persistent preferred mode. Starts model loading on first selection, including when called with the default false. Asynchronously prepares its decoder after active playback and releases the unused decoder. Queued requests retain their captured modes. Returns no values, or `nil, error`. |
-| `Status()` | Returns JSON with `api_version=4`, boolean `capable`, capability `reason` (empty if capable), model `state` (`unavailable`, `idle`, `loading`, `warming`, `ready`, `failed`), `detail`, `backend`, `threads`, `warmup_ms`, `model_load_ms`, `warmup_phase`, `decoder_mode` (`full`/`stream`, empty before preparation), `preferred_stream`, `decoder_prepare_ms` (last switch), and `outstanding`. CUDA capability checks the driver, device 0, runtime file presence and common model assets. Inference loads after the first Configure or Speak. CUDA readiness follows reference preparation and representative language/decoder inference warmup. `warmup_ms` includes model loading and inference warmup; `model_load_ms` isolates shared model loading; decoder loading is included in preparation/warmup. `warmup_phase` reports progress. Requests queue during warmup. First installation can take several minutes to populate the CUDA compilation cache. Warmup is silent and does not guarantee all possible text lengths or new reference voices are already cached. |
-| `Cancel(id)` | Cancels queued work or signals active work. Stops full-line playback immediately; streaming observes its existing cancellation signal. Synthesis cancellation is checked between ONNX calls; a currently executing call or model construction may finish first. No cancelled output is subsequently played. Unknown IDs are ignored. |
+| `Configure(stream)` | Boolean persistent preferred mode. Starts model loading on first selection, including when called with the default false. Asynchronously prepares the selected decoder path. CUDA releases the unused decoder. Vulkan shares its model weights across modes. Queued requests retain their captured modes. Returns no values, or `nil, error`. |
+| `Status()` | Returns JSON with `api_version=4`, boolean `capable`, capability `reason` (empty if capable), model `state` (`unavailable`, `idle`, `loading`, `warming`, `ready`, `failed`), `detail`, `backend`, `threads`, `warmup_ms`, `model_load_ms`, `warmup_phase`, `decoder_mode` (`full`/`stream`, empty before preparation), `preferred_stream`, `decoder_prepare_ms` (last switch), and `outstanding`. CUDA capability checks the driver, device 0, runtime file presence and common model assets. Vulkan capability checks the system Vulkan 1.2 loader, compatible physical GPU and GGUF assets. Inference loads after the first Configure or Speak. CUDA readiness follows reference preparation and representative language/decoder inference warmup. `warmup_ms` includes model loading and inference warmup; `model_load_ms` isolates shared model loading; decoder loading is included in preparation/warmup. `warmup_phase` reports progress. Requests queue during warmup. First installation can take several minutes to populate the CUDA compilation cache. Warmup is silent and does not guarantee all possible text lengths or new reference voices are already cached. |
+| `Cancel(id)` | Cancels queued work or signals active work. Stops full-line playback immediately; streaming observes its existing cancellation signal. Synthesis cancellation is checked between inference operations; a currently executing call or model construction may finish first. No cancelled output is subsequently played. Unknown IDs are ignored. |
 | `Pause(id)` / `Resume(id)` | Pause/resume an active request. Pausing before playback holds the completed audio until resumed. Returns `nil, error` for missing or terminal requests. |
 | `StopAll()` | Cancels active and queued work and forgets all request IDs. The warmed model and up to four reference-voice conditionings remain reusable. |
 
@@ -36,14 +38,14 @@ All API failures return `nil, error`; successful control functions return no val
 
 | Field | Contract/default |
 |---|---|
-| `text` | Required UTF-8 string, 1â€“2000 bytes, no embedded NUL. English Turbo model. |
+| `text` | Required UTF-8 string, 1–2000 bytes, no embedded NUL. English Turbo model. |
 | `voice` | Optional absolute PCM WAV path, at most 16 MiB and 30 seconds. Omit to use the model bundle's reference voice. |
-| `volume` | 0â€“1, default 1. Per-request source volume; does not alter system volume. |
-| `max_tokens` | Integer 1â€“1000, default 400. Bounds synthesis length; reaching the limit without an end token fails without playing audio. |
-| `temperature` | 0.05â€“2, default 0.8. |
-| `exaggeration` | 0â€“1, default 0.5. |
-| `cfg_weight` | 0â€“1, default 0.5. |
-| `seed` | Integer 0â€“4294967295, default 0. |
+| `volume` | 0–1, default 1. Per-request source volume; does not alter system volume. |
+| `max_tokens` | Integer 1–1000, default 400. Reaching the limit without an end token fails the request and stops any active streaming playback. |
+| `temperature` | 0.05–2, default 0.8. |
+| `exaggeration` | Turbo requires 0, which is the default. |
+| `cfg_weight` | Turbo requires 0, which is the default. |
+| `seed` | Integer 0–4294967295, default 0. |
 
 `position` and `duration` are seconds. Position comes from XAudio2's processed-sample counter, sampled by native playback, and stops during pause; it is not elapsed synthesis time. Device/output latency is not subtracted. This plugin does not spatialize sound, apply BG3 mixer volume, or animate faces. Audio2Face can remain installed alongside it, but this API does not automatically submit facial inference.
 
@@ -62,7 +64,7 @@ API version 3 introduced these additions and includes the version 2 APIs. These 
 | `Speak({..., await_start=true, lip_sync="Audio2Face" or "OVR2Viseme"})` | Generates audio but holds it silently in `ready` until `Resume(id)`. `Poll(id).audio_path` exposes its retained PCM16 WAV once ready. OVR requests additionally compute timing using the bundled CPU SDK. |
 | `Timeline(id)` | Returns the completed OVR timeline JSON (`version=1`, `mapping=sapi-22`, `ovr_viseme` labels, milliseconds), or `nil, error` if unavailable. Read separately from ordinary clock polls. |
 | `Release(id)` | Cancels and releases a request. Its temporary analysis WAV is removed after the worker relinquishes it. Terminal eviction/reset also releases files. Consumers must finish/cancel facial inference before releasing analysis audio. |
-| `InstallVoice(voiceID, audioBytes)` | Asynchronously decodes a WAV/OGG/supported BG3 WEM into a persistent PCM16 voice reference. Returns an integer setup ID. IDs permit lowercase ASCII letters, digits, hyphen and underscore, 1–100 characters. Audio is limited to 16 MiB and 30 seconds. At most four setup jobs may be outstanding. |
+| `InstallVoice(voiceID, audioBytes)` | Asynchronously decodes a WAV/OGG/supported BG3 WEM into a persistent PCM16 voice reference. Returns an integer setup ID. IDs permit lowercase ASCII letters, digits, hyphen and underscore, 1�100 characters. Audio is limited to 16 MiB and 30 seconds. At most four setup jobs may be outstanding. |
 | `PollVoice(setupID)` | Returns JSON with `state` (`queued`, `decoding`, `ready`, `failed`, `cancelled`, `missing`), `voice`, `path`, and `detail`. Retains up to 32 setup receipts. |
 | `Voices()` | Returns JSON mapping installed voice IDs to absolute reference WAV paths. |
 | `CancelVoiceSetup()` | Cancels queued/current setup publication; completed references remain. |
@@ -79,8 +81,16 @@ Streaming buffers at least 1.8 seconds before becoming ready, or the complete sh
 
 Streaming `audio_path` is mono PCM16 at 48000 Hz. Its `.json` sidecar atomically publishes matching `identity`, committed `samples`, and `finished` for Audio2Face `InferStream`. Consumers must read only committed samples and finish/cancel facial inference before `Release`. Release/reset/eviction remove PCM and metadata after worker ownership ends. `Timeline` remains the nonstreaming API; streaming timing is in `Poll.cues`.
 
-Streaming requires `model/onnx/stream_decoder.onnx` and `stream_decoder_final.onnx`. These composed graphs retain the existing flow/vocoder computations and keep intermediate mel/source caches on the GPU. Reference tensors are uploaded once per utterance. Graphs use FP16 internally with float32 API boundaries. Only the selected decoder path is loaded and warmed. Full processing remains available without the streaming graphs. Streaming still evaluates growing token prefixes; context is preserved. Native preferences are stored in `runtime.json` in the Chatterbox user data directory, with full processing as the initial default. No Python, WSL, AILFIRA or Hub is used at runtime.
+CUDA streaming requires `model/onnx/stream_decoder.onnx` and `stream_decoder_final.onnx`. These composed graphs retain the existing flow/vocoder computations and keep intermediate mel/source caches on the GPU. Reference tensors are uploaded once per utterance. Graphs use FP16 internally with float32 API boundaries. Only the selected decoder path is loaded and warmed. Full processing remains available without the streaming graphs. Streaming still evaluates growing token prefixes; context is preserved. Native preferences are stored in `runtime.json` in the Chatterbox user data directory, with full processing as the initial default. No Python, WSL, AILFIRA or Hub is used at runtime.
+
+## Full-line preparation overlap
 
 `Status().full_line_lookahead` is `true` when full-line generation can overlap an earlier line's playback. With `await_start=true, stream=false`, `ready` means the complete waveform and requested OVR timeline are available while playback remains held. `Resume(id)` admits playback; full-line and streaming requests share one playback slot. A held full-line request leaves playback available. Once either mode starts, it holds the slot through pause until playback completes, fails, or is cancelled. Other resumed requests wait for the slot.
 
 Full-line audio uses a shared XAudio2 engine and its existing completion callbacks. `Poll`, `Clock`, and completion callback wakeups update playback state. Completed PCM buffers are released promptly; analysis WAVs remain until request release. The engine stops when idle. Cancellation stops active full-line audio immediately. This is an additive API v4 capability; consumers needing overlap must check the capability instead of assuming v4 alone guarantees it.
+
+## Vulkan provider (default)
+
+The Vulkan build of `Mazzle_Chatterbox.dll` registers the same `Ext.Chatterbox` API. Install a single DLL variant. Vulkan assets live in `NativeMods/MazzleChatterboxVulkan` and contain the Turbo T3 and S3Gen GGUFs, the default WAV, and the existing voice-import and OVR runtimes. Capability requires a discrete or integrated Vulkan 1.2 GPU with a compute queue and 16-bit storage-buffer access, plus all three model assets. `Status().backend` is `ggml-vulkan-language-vulkan-decoder`. The Vulkan driver supplies the only accelerator runtime. Inference loads on first Configure or Speak.
+
+The Vulkan build shares one model pair between full and streaming generation. Mode preparation warms the selected path on the speech worker. Streaming runs one autoregressive sequence and publishes PCM for 25-token hops with three lookahead tokens and the same final-tail, sample-clock and lip-sync contract. The decoder keeps STFT and HiFT in one Vulkan graph and reuses device scratch buffers. It retains mel and source overlap in host memory between graph stages. Reference conditioning is cached across requests. Turbo accepts zero for `cfg_weight` and `exaggeration` and these are the defaults in this variant. Audio2Face is independently installed and consumes the same held WAV or committed PCM and metadata.
