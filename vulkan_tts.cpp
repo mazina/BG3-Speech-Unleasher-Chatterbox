@@ -430,7 +430,7 @@ void VulkanTTS::warmup(const Voice& voice, bool streaming,
         // than the worst-case warmup allocation for the entire game session.
         // Larger real requests grow this workspace lazily as before.
         s3gen_trim_workspace();
-        warm_decoder(64);
+        warm_decoder(400);
     }
 }
 
