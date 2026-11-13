@@ -8,6 +8,7 @@
 #include "voices.h"
 #include <mutex>
 #include "se_resolve.h"
+#include "se_initialize_hook.h"
 #include "vendor/runtime_module.h"
 #include "vendor/se_abi.h"
 #include "vendor/lua_value.h"
@@ -47,8 +48,9 @@ static int PollVoice(void*L){return Safe(L,[&]{PushText(L,voices->poll(Integer(L
 static int CancelVoiceSetup(void*L){return Safe(L,[&]{voices->reset();return 0;});}
 static OptionalInt Load(void*state,char const*text){auto code=Borrow(text),name=Borrow("NativeChatterboxBindings");OptionalInt ret{};Se<OptionalInt*(*)(void*,OptionalInt*,SeString const*,SeString const*,int)>(RVA_LoadScript)(state,&ret,&code,&name,0);return ret;}
 static void Bind(void*L,char const*n,int(*fn)(void*)){PushText(L,n);Se<void(*)(void*,int(*)(void*),int)>(RVA_PushClosure)(L,fn,0);Se<void(*)(void*,int)>(RVA_SetTable)(L,-3);}
-using InitializeFn=void(*)(void*);static InitializeFn nextInitialize;
+static InitializeFn nextInitialize;
 static void InitializeState(void*state){nextInitialize(state);service->reset();voices->reset();void*L=Field<void*>(state,SeAbi::StateLua);int top=Top(L);if(!Se<int(*)(void*,int)>(RVA_CheckStack)(L,64)){Log("Failed to reserve Lua binding stack");return;}try{auto r=Load(state,"local a={};rawset(Ext,'Chatterbox',a);return a");if(!r.hasValue||r.value!=1)throw std::runtime_error("Cannot create native API table");Bind(L,"Status",Status);Bind(L,"Speak",Speak);Bind(L,"Poll",Poll);Bind(L,"Clock",Clock);Bind(L,"Configure",Configure);Bind(L,"Cancel",Cancel);Bind(L,"StopAll",StopAll);Bind(L,"Pause",Pause);Bind(L,"Resume",Resume);Bind(L,"Release",Release);Bind(L,"Timeline",Timeline);Bind(L,"Voices",Voices);Bind(L,"InstallVoice",InstallVoice);Bind(L,"PollVoice",PollVoice);Bind(L,"CancelVoiceSetup",CancelVoiceSetup);auto cleanup=Load(state,"Ext.Events.Shutdown:Subscribe(function() Ext.Chatterbox.StopAll() end); Ext.Events.GameStateChanged:Subscribe(function(e) if tostring(e.ToState) == \"UnloadLevel\" or tostring(e.ToState) == \"Disconnect\" then Ext.Chatterbox.StopAll() end end)");if(!cleanup.hasValue)throw std::runtime_error("Cannot register speech cleanup handlers");Log("Client Chatterbox API initialized");}catch(std::exception const&e){Log(e.what());}SetTop(L,top);}
+extern "C" __declspec(dllexport) void* MazzleClientInitializeHook(){return reinterpret_cast<void*>(InitializeState);}
 static void Start(){HMODULE pinned{};if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,reinterpret_cast<LPCWSTR>(&Start),&pinned))throw std::runtime_error("Cannot pin process-lifetime native module");PWSTR appData=nullptr;if(FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData,KF_FLAG_DEFAULT,nullptr,&appData)))throw std::runtime_error("LocalAppData unavailable");std::filesystem::path root=std::filesystem::path(appData)/"Larian Studios"/"Baldur's Gate 3"/"Script Extender";CoTaskMemFree(appData);std::filesystem::create_directories(root);logFile=_wfsopen((root/"MazzleNativeChatterbox.log").c_str(),L"w",_SH_DENYNO);auto nativeMods=std::filesystem::path(RuntimeModule::ModulePath(module)).parent_path();
 #ifdef MAZZLE_CHATTERBOX_CUDA
  auto assets=nativeMods/"MazzleChatterboxCuda";
@@ -57,23 +59,12 @@ static void Start(){HMODULE pinned{};if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX
 #endif
  RuntimeModule::Finder finder;bool ambiguous=false;auto candidate=RuntimeModule::WaitForModule(finder,ambiguous,[]{Sleep(100);});if(ambiguous)throw std::runtime_error("Multiple standalone Script Extender modules found; no hooks installed");if(!candidate.module)throw std::runtime_error("Script Extender module unavailable after 60 seconds at deferred SDL startup; no hooks installed");auto resolved=ResolveSe(candidate.path);seBase=reinterpret_cast<Byte*>(candidate.module);auto dos=reinterpret_cast<IMAGE_DOS_HEADER*>(seBase);auto nt=reinterpret_cast<IMAGE_NT_HEADERS64*>(seBase+dos->e_lfanew);if(nt->FileHeader.TimeDateStamp!=resolved.timestamp||nt->OptionalHeader.SizeOfImage!=resolved.imageSize)throw std::runtime_error("Loaded SE image differs from resolved file");using namespace RuntimeResolver;
  rvaToLString=resolved.rva[Slot(Id::ToLString)];RVA_LoadScript=resolved.rva[Slot(Id::LoadScript)];RVA_SetTop=resolved.rva[Slot(Id::SetTop)];RVA_Index=resolved.rva[Slot(Id::Index)];RVA_PushString=resolved.rva[Slot(Id::PushString)];RVA_PushClosure=resolved.rva[Slot(Id::PushClosure)];RVA_SetTable=resolved.rva[Slot(Id::SetTable)];RVA_CheckStack=resolved.rva[Slot(Id::CheckStack)];
- auto slot=reinterpret_cast<void**>(seBase+resolved.initializeSlot);auto expected=seBase+resolved.rva[Slot(Id::ClientInitialize)];auto previous=*slot;
- if(previous!=expected){
-  HMODULE owner=nullptr; MEMORY_BASIC_INFORMATION info{};
-  if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,reinterpret_cast<LPCWSTR>(previous),&owner)
-    ||_wcsicmp(std::filesystem::path(RuntimeModule::ModulePath(owner)).filename().c_str(),L"Mazzle_Audio2Face.dll")
-    ||!VirtualQuery(previous,&info,sizeof(info))||!(info.Protect&(PAGE_EXECUTE|PAGE_EXECUTE_READ|PAGE_EXECUTE_READWRITE|PAGE_EXECUTE_WRITECOPY)))throw std::runtime_error("Unrecognized client initialization hook; no hook installed");
- }
- // Load the pinned inference dependency only after SDL startup, from our assets.
-#ifndef MAZZLE_CHATTERBOX_CUDA
- if(!LoadLibraryExW((assets/L"DirectML.dll").c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS))throw std::runtime_error("Cannot load bundled DirectML");
-#endif
- if(!LoadLibraryExW((assets/L"onnxruntime.dll").c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS))throw std::runtime_error("Cannot load bundled ONNX Runtime");
- auto data=root/"Mazzle_Lib"/"ScriptExtender"/"chatterbox";voices=new VoiceStore(data/"voices",assets);service=new SpeechService(assets,data);nextInitialize=reinterpret_cast<InitializeFn>(previous);
- DWORD old{};if(!VirtualProtect(slot,sizeof(void*),PAGE_READWRITE,&old))throw std::runtime_error("Cannot update client Initialize virtual slot");
- auto observed=InterlockedCompareExchangePointer(slot,reinterpret_cast<void*>(InitializeState),previous);DWORD ignored;VirtualProtect(slot,sizeof(void*),old,&ignored);
- if(observed!=previous)throw std::runtime_error("Client initialization hook changed during registration");
- Log("Native Chatterbox initialized; existing Audio2Face registration preserved");
+ auto slot=reinterpret_cast<void**>(seBase+resolved.initializeSlot);auto expected=seBase+resolved.rva[Slot(Id::ClientInitialize)];
+ auto data=root/"Mazzle_Lib"/"ScriptExtender"/"chatterbox";
+ voices=new VoiceStore(data/"voices",assets);
+ service=new SpeechService(assets,data);
+ InstallClientInitializeHook(slot,expected,InitializeState,nextInitialize);
+ Log("Native Chatterbox client hook installed");
 
 }
 static void InitializeDeferred(){if(started.test_and_set())return;try{Start();}catch(std::exception const&e){Log(std::string("FAILED: ")+e.what());OutputDebugStringA(e.what());}}

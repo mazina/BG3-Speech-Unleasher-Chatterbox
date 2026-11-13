@@ -9,6 +9,7 @@
 #include <mutex>
 #include <thread>
 #include <cmath>
+#include <onnxruntime_c_api.h>
 #include "speech.h"
 #include "native_audio.h"
 #include "cancel.h"
@@ -18,31 +19,125 @@ namespace {
 #ifdef MAZZLE_CHATTERBOX_CUDA
 constexpr char BackendName[] = "onnx-cuda-language-cuda-decoder";
 
-void LoadCudaRuntime(const std::filesystem::path& assets) {
-    // Load the app-local dependencies by absolute path on the worker.
-    // cuDNN loads its engines by name during the first inference.
-    constexpr wchar_t const* libraries[] = {
+constexpr wchar_t const* CudaLibraries[] = {
         L"cudart64_12.dll", L"cublasLt64_12.dll", L"cublas64_12.dll",
         L"cufft64_11.dll", L"nvrtc-builtins64_128.dll", L"nvrtc64_120_0.dll",
         L"cudnn64_9.dll", L"cudnn_ops64_9.dll",
         L"cudnn_graph64_9.dll", L"cudnn_heuristic64_9.dll", L"cudnn_cnn64_9.dll",
         L"cudnn_adv64_9.dll", L"cudnn_engines_precompiled64_9.dll",
         L"cudnn_engines_runtime_compiled64_9.dll"
-    };
-    for (const auto name : libraries) {
-        const auto path = assets / name;
-        if (!LoadLibraryExW(path.c_str(), nullptr,
-                            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)) {
-            const auto error = GetLastError();
-            throw std::runtime_error("Cannot load CUDA runtime component " +
-                                     path.filename().string() + " (Windows error " +
-                                     std::to_string(error) + ")");
-        }
-    }
+};
+
+std::string CheckCudaDriver() {
+    struct DriverModule {
+        HMODULE handle = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        ~DriverModule() { if (handle) FreeLibrary(handle); }
+    } driver;
+    if (!driver.handle) return "NVIDIA CUDA driver is missing";
+
+    const auto init = reinterpret_cast<int(WINAPI*)(unsigned)>(GetProcAddress(driver.handle, "cuInit"));
+    const auto getVersion = reinterpret_cast<int(WINAPI*)(int*)>(GetProcAddress(driver.handle, "cuDriverGetVersion"));
+    const auto getCount = reinterpret_cast<int(WINAPI*)(int*)>(GetProcAddress(driver.handle, "cuDeviceGetCount"));
+    const auto getDevice = reinterpret_cast<int(WINAPI*)(int*, int)>(GetProcAddress(driver.handle, "cuDeviceGet"));
+    const auto getAttribute = reinterpret_cast<int(WINAPI*)(int*, int, int)>(GetProcAddress(driver.handle, "cuDeviceGetAttribute"));
+    if (!init || !getVersion || !getCount || !getDevice || !getAttribute)
+        return "NVIDIA CUDA driver exports are incomplete";
+
+    // cuDNN 9.8 and the bundled NVRTC 12.8 kernels require the CUDA 12.8 driver.
+    int version = 0;
+    if (getVersion(&version) != 0 || version < 12080)
+        return "NVIDIA CUDA driver must support CUDA 12.8";
+    const int result = init(0);
+    if (result != 0)
+        return "NVIDIA CUDA driver initialization failed (CUDA error " + std::to_string(result) + ")";
+    int count = 0;
+    if (getCount(&count) != 0 || count <= 0) return "No NVIDIA CUDA device is available";
+
+    constexpr int ComputeCapabilityMajor = 75;
+    constexpr int ComputeCapabilityMinor = 76;
+    int device = 0, major = 0, minor = 0;
+    if (getDevice(&device, 0) != 0 ||
+        getAttribute(&major, ComputeCapabilityMajor, device) != 0 ||
+        getAttribute(&minor, ComputeCapabilityMinor, device) != 0)
+        return "Cannot determine CUDA compute capability for device 0";
+    constexpr int supported[] = {50, 60, 61, 70, 75, 80, 86, 89, 90, 100, 120};
+    const auto architecture = major * 10 + minor;
+    if (std::find(std::begin(supported), std::end(supported), architecture) == std::end(supported))
+        return "CUDA device 0 has unsupported compute capability " +
+               std::to_string(major) + "." + std::to_string(minor);
+    return {};
 }
+
 #else
 constexpr char BackendName[] = "onnx-cpu-language-directml-decoder";
 #endif
+
+void RequireAsset(const std::filesystem::path& path) {
+    if (!std::filesystem::is_regular_file(path) || std::filesystem::file_size(path) == 0)
+        throw std::runtime_error("Missing " + path.filename().string());
+}
+
+std::string CheckCapability(const std::filesystem::path& assets) {
+    try {
+        RequireAsset(assets / "onnxruntime.dll");
+#ifdef MAZZLE_CHATTERBOX_CUDA
+        RequireAsset(assets / "onnxruntime_providers_shared.dll");
+        RequireAsset(assets / "onnxruntime_providers_cuda.dll");
+        for (auto name : CudaLibraries) RequireAsset(assets / name);
+#else
+        RequireAsset(assets / "DirectML.dll");
+#endif
+        const auto manifest = chatterbox::load_manifest(assets / "model");
+        chatterbox::BundleValidationOptions options;
+        options.require_default_voice = true;
+#ifdef MAZZLE_CHATTERBOX_CUDA
+        options.require_onnx_external_data = true;
+#endif
+        const auto issues = chatterbox::validate_bundle(manifest, options);
+        if (!issues.empty()) return issues.front();
+        if (manifest.backend != "onnx") return "The Chatterbox bundle requires ONNX models";
+        RequireAsset(assets / "model/default_voice.wav");
+#ifdef MAZZLE_CHATTERBOX_CUDA
+        return CheckCudaDriver();
+#else
+        return {};
+#endif
+    } catch (const std::exception& e) {
+        return e.what();
+    }
+}
+
+void CheckDecoderAssets(const std::filesystem::path& assets, bool stream) {
+    if (!stream) return;
+    const auto onnx = assets / "model/onnx";
+    RequireAsset(onnx / "stream_decoder.onnx");
+    RequireAsset(onnx / "stream_decoder_final.onnx");
+}
+
+HMODULE LoadRuntimeLibrary(const std::filesystem::path& path) {
+    const auto handle = LoadLibraryExW(path.c_str(), nullptr,
+                                     LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (!handle) {
+        const auto error = GetLastError();
+        throw std::runtime_error("Cannot load " + path.filename().string() +
+                                 " (Windows error " + std::to_string(error) + ")");
+    }
+    return handle;
+}
+
+void LoadInferenceRuntime(const std::filesystem::path& assets) {
+#ifdef MAZZLE_CHATTERBOX_CUDA
+    // cuDNN loads its engines by name during the first inference.
+    for (auto name : CudaLibraries) LoadRuntimeLibrary(assets / name);
+    LoadRuntimeLibrary(assets / "onnxruntime_providers_shared.dll");
+#else
+    LoadRuntimeLibrary(assets / "DirectML.dll");
+#endif
+    auto runtime = LoadRuntimeLibrary(assets / "onnxruntime.dll");
+    auto getApiBase = reinterpret_cast<decltype(&OrtGetApiBase)>(GetProcAddress(runtime, "OrtGetApiBase"));
+    if (!getApiBase || !getApiBase()->GetApi(ORT_API_VERSION))
+        throw std::runtime_error("Bundled ONNX Runtime has an incompatible API version");
+}
 void Check(HRESULT hr){if(FAILED(hr))throw std::runtime_error("Windows audio error: "+std::to_string(uint32_t(hr)));}
 struct FullAudio : IXAudio2VoiceCallback {
  std::vector<float> pcm;IXAudio2SourceVoice* source=nullptr;bool started=false;
@@ -77,19 +172,20 @@ struct SpeechService::Impl {
  std::deque<std::shared_ptr<Job>> queue;
  std::map<uint64_t,std::shared_ptr<Job>> jobs;
  ComPtr<IXAudio2> fullEngine;IXAudio2MasteringVoice* fullMaster=nullptr;uint64_t playbackOwner=0;bool fullEngineRunning=false;std::atomic_bool audioWake=false;
- std::thread worker; bool stopping=false,warmupPending=true,preferredStream=false; uint64_t next=1;
+ std::thread worker; bool stopping=false,warmupPending=false,preferredStream=false; uint64_t next=1;
+ const std::string capabilityReason;
  std::string state="idle",detail,modelVariant,warmupPhase; double warmupMs=0,modelLoadMs=0,decoderPrepareMs=0;std::string decoderMode; std::atomic_bool warmupCancelled=false;
- Impl(std::filesystem::path path,std::filesystem::path d):assets(std::move(path)),data(std::move(d)){if(data.empty())data=std::filesystem::temp_directory_path()/"MazzleChatterbox";std::filesystem::create_directories(data/"audio");{std::ifstream settings(data/"runtime.json");if(settings){auto config=Json::parse(settings,nullptr,false);if(config.is_object()&&config.contains("stream")&&config["stream"].is_boolean())preferredStream=config["stream"].get<bool>();}}worker=std::thread([this]{run();});}
- ~Impl(){ {std::lock_guard lock(mutex);stopping=true;warmupCancelled=true;for(auto&[id,j]:jobs)j->cancelled=true;refreshFull();}cv.notify_all();worker.join();jobs.clear();queue.clear();if(fullMaster)fullMaster->DestroyVoice();fullEngine.Reset();}
+ Impl(std::filesystem::path path,std::filesystem::path d):assets(std::move(path)),data(std::move(d)),capabilityReason(CheckCapability(assets)){
+  if(!capabilityReason.empty()){state="unavailable";detail=capabilityReason;}
+  if(data.empty())data=std::filesystem::temp_directory_path()/"MazzleChatterbox";std::filesystem::create_directories(data/"audio");{std::ifstream settings(data/"runtime.json");if(settings){auto config=Json::parse(settings,nullptr,false);if(config.is_object()&&config.contains("stream")&&config["stream"].is_boolean())preferredStream=config["stream"].get<bool>();}}if(capabilityReason.empty())worker=std::thread([this]{run();});}
+ ~Impl(){ {std::lock_guard lock(mutex);stopping=true;warmupCancelled=true;for(auto&[id,j]:jobs)j->cancelled=true;refreshFull();}cv.notify_all();if(worker.joinable())worker.join();jobs.clear();queue.clear();if(fullMaster)fullMaster->DestroyVoice();fullEngine.Reset();}
  #include "full_audio.inl"
  #include "streaming.inl"
  void run(){
   HRESULT com=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
   std::unique_ptr<chatterbox::ChatterboxTTS> tts;
   std::map<std::string,chatterbox::Conditionals> voices;
-#ifdef MAZZLE_CHATTERBOX_CUDA
-  bool cudaLoaded = false;
-#endif
+  bool runtimeLoaded = false;
   for(;;){
    std::shared_ptr<Job> job;bool stream=false;
    {std::unique_lock lock(mutex);cv.wait(lock,[&]{return stopping||warmupPending||!queue.empty()||audioWake.load();});if(stopping)break;audioWake=false;refreshFull();if(!warmupPending&&queue.empty())continue;if(warmupPending){warmupPending=false;job=std::make_shared<Job>();job->id=0;}else{job=queue.front();queue.pop_front();}if(job->cancelled)continue;job->state="preparing";stream=job->id==0?preferredStream:job->streaming;}
@@ -99,12 +195,11 @@ struct SpeechService::Impl {
      {std::lock_guard lock(mutex);state="loading";detail.clear();warmupPhase="model loading";}
      synthesisCancelled=&warmupCancelled;
      auto start=GetTickCount64();
-#ifdef MAZZLE_CHATTERBOX_CUDA
-     if (!cudaLoaded) {
-         LoadCudaRuntime(assets);
-         cudaLoaded = true;
+     CheckDecoderAssets(assets,stream);
+     if (!runtimeLoaded) {
+         LoadInferenceRuntime(assets);
+         runtimeLoaded = true;
      }
-#endif
      tts=std::make_unique<chatterbox::ChatterboxTTS>(chatterbox::load_manifest(assets/"model"));
      {std::lock_guard lock(mutex);modelLoadMs=double(GetTickCount64()-start);modelVariant=tts->manifest().variant;}
 #ifdef MAZZLE_CHATTERBOX_CUDA
@@ -123,6 +218,7 @@ struct SpeechService::Impl {
     }
     const std::string mode=stream?"stream":"full";
     if(decoderMode!=mode){
+      CheckDecoderAssets(assets,stream);
       auto start=GetTickCount64();
       {std::lock_guard lock(mutex);state="warming";warmupPhase="switching decoder";}
       // Mode preparation belongs to the service, not to a cancellable utterance.
@@ -193,6 +289,8 @@ uint64_t SpeechService::speak(Json const&r){
  if(r.contains("await_start")&&!r["await_start"].is_boolean())throw std::runtime_error("await_start must be boolean");
  if(r.contains("lip_sync")&&(!r["lip_sync"].is_string()||(r["lip_sync"]!="Audio2Face"&&r["lip_sync"]!="OVR2Viseme")))throw std::runtime_error("Invalid lip_sync");
  std::lock_guard lock(impl->mutex);
+ if(!impl->capabilityReason.empty())throw std::runtime_error(impl->capabilityReason);
+ CheckDecoderAssets(impl->assets,r.value("stream",false));
  impl->refreshFull();size_t active=0;for(auto const&[id,j]:impl->jobs)if(!Terminal(j->state))++active;
  if(active>=4)throw std::runtime_error("Speech queue full (four outstanding requests)");
  while(impl->jobs.size()>=32){auto it=std::find_if(impl->jobs.begin(),impl->jobs.end(),[](auto const&p){return Terminal(p.second->state);});if(it==impl->jobs.end())break;impl->jobs.erase(it);}
@@ -213,13 +311,18 @@ SpeechService::Clock SpeechService::clock(uint64_t id){
 }
 void SpeechService::configure(bool stream){
  std::lock_guard lock(impl->mutex);
- if(impl->preferredStream==stream)return;
+ if(!impl->capabilityReason.empty())throw std::runtime_error(impl->capabilityReason);
+ CheckDecoderAssets(impl->assets,stream);
+ if(impl->preferredStream==stream){
+  if(impl->state=="idle"||impl->state=="failed"){impl->warmupPending=true;impl->cv.notify_all();}
+  return;
+ }
  auto temporary=impl->data/"runtime.json.tmp",target=impl->data/"runtime.json";
  {std::ofstream out(temporary);out<<Json{{"stream",stream}}.dump();out.close();if(!out)throw std::runtime_error("Cannot save decoder preference");}
  if(!MoveFileExW(temporary.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING))throw std::runtime_error("Cannot replace decoder preference");
  impl->preferredStream=stream;impl->warmupPending=true;impl->cv.notify_all();
 }
-Json SpeechService::status(){std::lock_guard lock(impl->mutex);impl->refreshFull();size_t outstanding=0;for(auto const&[id,j]:impl->jobs)if(!Terminal(j->state))++outstanding;return {{"api_version",4},{"full_line_lookahead",true},{"state",impl->state},{"detail",impl->detail},{"backend",BackendName},{"variant",impl->modelVariant},{"threads",2},{"warmup_ms",impl->warmupMs},{"model_load_ms",impl->modelLoadMs},{"warmup_phase",impl->warmupPhase},{"decoder_mode",impl->decoderMode},{"preferred_stream",impl->preferredStream},{"decoder_prepare_ms",impl->decoderPrepareMs},{"outstanding",outstanding}};}
+Json SpeechService::status(){std::lock_guard lock(impl->mutex);impl->refreshFull();size_t outstanding=0;for(auto const&[id,j]:impl->jobs)if(!Terminal(j->state))++outstanding;return {{"api_version",4},{"capable",impl->capabilityReason.empty()},{"reason",impl->capabilityReason},{"full_line_lookahead",true},{"state",impl->state},{"detail",impl->detail},{"backend",BackendName},{"variant",impl->modelVariant},{"threads",2},{"warmup_ms",impl->warmupMs},{"model_load_ms",impl->modelLoadMs},{"warmup_phase",impl->warmupPhase},{"decoder_mode",impl->decoderMode},{"preferred_stream",impl->preferredStream},{"decoder_prepare_ms",impl->decoderPrepareMs},{"outstanding",outstanding}};}
 void SpeechService::cancel(uint64_t id){std::lock_guard lock(impl->mutex);impl->refreshFull();auto it=impl->jobs.find(id);if(it!=impl->jobs.end()&&!Terminal(it->second->state)){it->second->cancelled=true;if(it->second->state=="queued")it->second->state="cancelled";}impl->queue.erase(std::remove_if(impl->queue.begin(),impl->queue.end(),[](auto const&j){return j->cancelled.load();}),impl->queue.end());impl->refreshFull();impl->cv.notify_all();}
 void SpeechService::pause(uint64_t id,bool value){std::lock_guard lock(impl->mutex);impl->refreshFull();auto it=impl->jobs.find(id);if(it==impl->jobs.end()||Terminal(it->second->state))throw std::runtime_error("No active speech request");it->second->paused=value;impl->refreshFull();impl->cv.notify_all();}
 void SpeechService::reset(){std::lock_guard lock(impl->mutex);for(auto&[id,j]:impl->jobs)j->cancelled=true;impl->refreshFull();impl->queue.clear();impl->jobs.clear();impl->cv.notify_all();}
