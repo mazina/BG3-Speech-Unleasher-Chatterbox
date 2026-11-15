@@ -1,6 +1,6 @@
 # Native Chatterbox API
 
-`Mazzle_Chatterbox.dll` adds `Ext.Chatterbox` to the client Lua VM. Requires NativeModLoader and a Script Extender ABI accepted by its instruction resolver. It runs English Chatterbox Turbo in-process and sends mono audio directly to the default Windows output device through XAudio2. No Python process or speech server is used.
+`Mazzle_Speech_Unleasher_Chatterbox.dll` adds `Ext.Chatterbox` to the client Lua VM. Requires NativeModLoader and a Script Extender ABI accepted by its instruction resolver. It runs English Chatterbox Turbo in-process and sends mono audio directly to the default Windows output device through XAudio2. No Python process or speech server is used.
 
 ## Example
 
@@ -87,6 +87,6 @@ Full-line audio uses a shared XAudio2 engine and its existing completion callbac
 
 ## Vulkan provider
 
-The Vulkan build of `Mazzle_Chatterbox.dll` registers the same `Ext.Chatterbox` API. Install a single DLL variant. Vulkan assets live in `NativeMods/MazzleChatterboxVulkan` and contain the Turbo T3 and S3Gen GGUFs, the default WAV, and the existing voice-import and OVR runtimes. Capability requires a discrete or integrated Vulkan 1.2 GPU with a compute queue and 16-bit storage-buffer access, plus all three model assets. `Status().backend` is `ggml-vulkan-language-vulkan-decoder`. The Vulkan driver supplies the only accelerator runtime. Inference loads on first Configure or Speak.
+The Vulkan build of `Mazzle_Speech_Unleasher_Chatterbox.dll` registers the same `Ext.Chatterbox` API. Install a single DLL variant. Vulkan assets live in `NativeMods/MazzleChatterboxVulkan` and contain the Turbo T3 and S3Gen GGUFs, the default WAV, and the existing voice-import and OVR runtimes. Capability requires a discrete or integrated Vulkan 1.2 GPU with a compute queue and 16-bit storage-buffer access, plus all three model assets. `Status().backend` is `ggml-vulkan-language-vulkan-decoder`. The Vulkan driver supplies the only accelerator runtime. Inference loads on first Configure or Speak.
 
 The Vulkan build shares one model pair between full and streaming generation. Mode preparation warms the selected path on the speech worker. Streaming runs one autoregressive sequence and publishes PCM for 25-token hops with three lookahead tokens and the same final-tail, sample-clock and lip-sync contract. The decoder keeps STFT and HiFT in one Vulkan graph and reuses device scratch buffers. It retains mel and source overlap in host memory between graph stages. Reference conditioning is cached across requests. Turbo accepts zero for `cfg_weight` and `exaggeration` and these are the defaults in this variant. Audio2Face is independently installed and consumes the same held WAV or committed PCM and metadata.

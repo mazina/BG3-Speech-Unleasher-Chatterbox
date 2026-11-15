@@ -25,7 +25,11 @@ inline bool IsMazzleInitializeHook(void* address) {
                             reinterpret_cast<LPCWSTR>(address), &owner)) return false;
 
     const auto name = std::filesystem::path(RuntimeModule::ModulePath(owner)).filename();
-    if (_wcsicmp(name.c_str(), L"Mazzle_Audio2Face.dll") &&
+    // Accept both distribution names during the v33 rename.
+    if (_wcsicmp(name.c_str(), L"Mazzle_BG3_Audio2Face.dll") &&
+        _wcsicmp(name.c_str(), L"Mazzle_Speech_Unleasher_Chatterbox.dll") &&
+        _wcsicmp(name.c_str(), L"Mazzle_Speech_Unleasher_NVDA.dll") &&
+        _wcsicmp(name.c_str(), L"Mazzle_Audio2Face.dll") &&
         _wcsicmp(name.c_str(), L"Mazzle_Chatterbox.dll") &&
         _wcsicmp(name.c_str(), L"Mazzle_NVDA.dll")) return false;
 
