@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <deque>
 #include <map>
+#include <set>
 #include <mutex>
 #include <thread>
 #include <cmath>
@@ -174,6 +175,7 @@ struct FullAudio : IXAudio2VoiceCallback {
 };
 struct Job {
  bool streaming=false,finished=false,starved=false;uint64_t revision=0;double firstAudioMs=0;Json cues=Json::array();std::vector<size_t> cueEnds;
+ bool background=false; uint64_t backgroundEpoch=0; double voicePrepareMs=0; std::string voiceCache;
  uint64_t id; Json request; std::atomic_bool cancelled=false; bool paused=false;
  std::filesystem::path audioPath; Json visemes;std::unique_ptr<FullAudio> full;
  ~Job(){if(!audioPath.empty()){std::error_code ec;std::filesystem::remove(audioPath,ec);auto header=audioPath;header+=".json";std::filesystem::remove(header,ec);header+=".tmp";std::filesystem::remove(header,ec);}}
@@ -189,6 +191,16 @@ struct SpeechService::Impl {
  std::mutex mutex; std::condition_variable cv;
  std::deque<std::shared_ptr<Job>> queue;
  std::map<uint64_t,std::shared_ptr<Job>> jobs;
+ std::deque<std::string> voiceQueue;
+ std::set<std::filesystem::path> residentPaths;
+ std::shared_ptr<Job> backgroundJob;
+ uint64_t backgroundEpoch=0,voicePrepared=0,voiceFailed=0,voiceDiskHits=0;
+ std::string voiceError;
+ bool canPrepareVoice() const {
+  if(voiceQueue.empty())return false;
+  for(auto& entry:jobs)if(!Terminal(entry.second->state))return false;
+  return true;
+ }
  ComPtr<IXAudio2> fullEngine;IXAudio2MasteringVoice* fullMaster=nullptr;uint64_t playbackOwner=0;bool fullEngineRunning=false;std::atomic_bool audioWake=false;
  std::thread worker; bool stopping=false,warmupPending=false,preferredStream=false; uint64_t next=1;
  const std::string capabilityReason;
@@ -196,7 +208,7 @@ struct SpeechService::Impl {
  Impl(std::filesystem::path path,std::filesystem::path d):assets(std::move(path)),data(std::move(d)),capabilityReason(CheckCapability(assets)){
   if(!capabilityReason.empty()){state="unavailable";detail=capabilityReason;}
   if(data.empty())data=std::filesystem::temp_directory_path()/"MazzleChatterbox";std::filesystem::create_directories(data/"audio");{std::ifstream settings(data/"runtime.json");if(settings){auto config=Json::parse(settings,nullptr,false);if(config.is_object()&&config.contains("stream")&&config["stream"].is_boolean())preferredStream=config["stream"].get<bool>();}}if(capabilityReason.empty())worker=std::thread([this]{run();});}
- ~Impl(){ {std::lock_guard lock(mutex);stopping=true;warmupCancelled=true;for(auto&[id,j]:jobs)j->cancelled=true;refreshFull();}cv.notify_all();if(worker.joinable())worker.join();jobs.clear();queue.clear();if(fullMaster)fullMaster->DestroyVoice();fullEngine.Reset();}
+ ~Impl(){ {std::lock_guard lock(mutex);stopping=true;warmupCancelled=true;if(backgroundJob)backgroundJob->cancelled=true;for(auto&[id,j]:jobs)j->cancelled=true;refreshFull();}cv.notify_all();if(worker.joinable())worker.join();jobs.clear();queue.clear();if(fullMaster)fullMaster->DestroyVoice();fullEngine.Reset();}
  #include "full_audio.inl"
  #include "streaming.inl"
  void run(){
@@ -206,9 +218,27 @@ struct SpeechService::Impl {
 #ifdef MAZZLE_CHATTERBOX_VULKAN
   VoiceConditioning defaultConditioning;
   std::string defaultVoiceKey;
+  std::deque<std::string> voiceLru;
+  std::map<std::string,std::filesystem::path> voicePaths;
+  auto rememberVoice = [&](const std::string& key,const std::filesystem::path& path,VoiceConditioning& prepared) {
+   if(voices.size()>=64){
+    std::set<std::filesystem::path> pinned;
+    {std::lock_guard lock(mutex);pinned=residentPaths;}
+    auto evict=std::find_if(voiceLru.begin(),voiceLru.end(),[&](const auto& k){return !pinned.count(voicePaths.at(k));});
+    if(evict==voiceLru.end())return false;
+    voices.erase(*evict);voicePaths.erase(*evict);voiceLru.erase(evict);
+   }
+   voices.emplace(key,std::move(prepared));voicePaths[key]=path;voiceLru.push_back(key);return true;
+  };
 #else
   bool runtimeLoaded = false;
 #endif
+  auto clearVoiceMemory = [&] {
+   voices.clear();
+#ifdef MAZZLE_CHATTERBOX_VULKAN
+   voiceLru.clear();voicePaths.clear();
+#endif
+  };
   const auto defaultVoice = assets / "model/default_voice.wav";
   auto progress = [&](const std::string& phase) {
       std::lock_guard lock(mutex);
@@ -216,7 +246,14 @@ struct SpeechService::Impl {
   };
   for(;;){
    std::shared_ptr<Job> job;bool stream=false;
-   {std::unique_lock lock(mutex);cv.wait(lock,[&]{return stopping||warmupPending||!queue.empty()||audioWake.load();});if(stopping)break;audioWake=false;refreshFull();if(!warmupPending&&queue.empty())continue;if(warmupPending){warmupPending=false;job=std::make_shared<Job>();job->id=0;}else{job=queue.front();queue.pop_front();}if(job->cancelled)continue;job->state="preparing";stream=job->id==0?preferredStream:job->streaming;}
+   {std::unique_lock lock(mutex);cv.wait(lock,[&]{return stopping||warmupPending||!queue.empty()||audioWake.load()||canPrepareVoice();});if(stopping)break;audioWake=false;refreshFull();
+    if(warmupPending){warmupPending=false;job=std::make_shared<Job>();job->id=0;}
+    else if(!queue.empty()){job=queue.front();queue.pop_front();}
+    else if(canPrepareVoice()){
+     job=std::make_shared<Job>();job->id=0;job->background=true;job->backgroundEpoch=backgroundEpoch;
+     job->request={{"voice",voiceQueue.front()}};voiceQueue.pop_front();backgroundJob=job;
+    }else continue;
+    if(job->cancelled)continue;job->state="preparing";stream=job->id==0?preferredStream:job->streaming;}
    synthesisCancelled=&job->cancelled;
    try {
     if(!tts){
@@ -226,6 +263,7 @@ struct SpeechService::Impl {
      CheckDecoderAssets(assets,stream);
 #ifdef MAZZLE_CHATTERBOX_VULKAN
      tts=std::make_unique<SynthesisEngine>(assets);
+     tts->set_cache_directory(data/"conditioning-v1");
      {std::lock_guard lock(mutex);modelLoadMs=double(GetTickCount64()-start);modelVariant="turbo";state="warming";}
      progress("Vulkan reference voice");
      defaultConditioning=tts->prepare_voice(defaultVoice);
@@ -267,8 +305,9 @@ struct SpeechService::Impl {
       {std::lock_guard lock(mutex);decoderPrepareMs=double(GetTickCount64()-start);decoderMode=mode;state="ready";warmupPhase="complete";}
       synthesisCancelled=&job->cancelled;
     }
-    if(job->id==0){synthesisCancelled=nullptr;continue;}
+    if(job->id==0&&!job->background){synthesisCancelled=nullptr;continue;}
     CheckSynthesisCancelled();
+    const auto voiceStart=GetTickCount64();
     auto voice=job->request.value("voice",std::string{});
     auto voicePath=voice.empty()?defaultVoice:std::filesystem::u8path(voice);
     if(!voicePath.is_absolute())throw std::runtime_error("voice must be an absolute WAV path");
@@ -277,19 +316,32 @@ struct SpeechService::Impl {
     auto voiceKey=VoiceKey(voicePath,size);
     auto cached=voices.find(voiceKey);
 #ifdef MAZZLE_CHATTERBOX_VULKAN
+    VoiceConditioning preparedVoice;
     const VoiceConditioning* conditioning = &defaultConditioning;
+    std::string cacheKind="memory";
     if (voicePath == defaultVoice) {
         if (voiceKey != defaultVoiceKey) {
             defaultConditioning = tts->prepare_voice(defaultVoice);
             defaultVoiceKey = voiceKey;
+            cacheKind=tts->last_voice_cache_hit()?"disk":"computed";
         }
     } else {
         if (cached == voices.end()) {
-            auto prepared = tts->prepare_voice(voicePath);
-            if (voices.size() >= 3) voices.erase(voices.begin());
-            cached = voices.emplace(voiceKey, std::move(prepared)).first;
+            preparedVoice=tts->prepare_voice(voicePath);
+            cacheKind=tts->last_voice_cache_hit()?"disk":"computed";
+            // Remove obsolete versions of this path before pinning its new data.
+            for(auto it=voicePaths.begin();it!=voicePaths.end();){
+             if(it->second==voicePath){voices.erase(it->first);std::erase(voiceLru,it->first);it=voicePaths.erase(it);}else ++it;
+            }
+            if(rememberVoice(voiceKey,voicePath,preparedVoice))cached=voices.find(voiceKey);
         }
-        conditioning = &cached->second;
+        if(cached!=voices.end()){
+         conditioning=&cached->second;std::erase(voiceLru,voiceKey);voiceLru.push_back(voiceKey);
+        }else conditioning=&preparedVoice;
+    }
+    {std::lock_guard lock(mutex);job->voicePrepareMs=double(GetTickCount64()-voiceStart);job->voiceCache=cacheKind;if(cacheKind=="disk")++voiceDiskHits;}
+    if(job->background){
+     std::lock_guard lock(mutex);++voicePrepared;voiceError.clear();backgroundJob.reset();synthesisCancelled=nullptr;continue;
     }
     auto generate = [&](const std::string& text, const chatterbox::GenerationOptions& options) {
         return tts->generate(text, options, *conditioning);
@@ -333,7 +385,16 @@ struct SpeechService::Impl {
      if(job->request.value("lip_sync",std::string{})=="OVR2Viseme")job->visemes=AnalyzeVisemes(audio.samples,audio.sample_rate,assets);
     }
     prepareFull(job,std::move(audio.samples),audio.sample_rate);
-   }catch(std::exception const&e){std::lock_guard lock(mutex);job->state=job->cancelled?"cancelled":"failed";if(!job->cancelled)job->error=e.what();if(state!="ready"){tts.reset();voices.clear();decoderMode.clear();state="failed";detail=e.what();}}
+   }catch(std::exception const&e){
+    if(job->background){
+     std::lock_guard lock(mutex);
+     if(job->cancelled){if(job->backgroundEpoch==backgroundEpoch&&!stopping)voiceQueue.push_front(job->request.at("voice").get<std::string>());}
+     else {++voiceFailed;voiceError=e.what();}
+     backgroundJob.reset();synthesisCancelled=nullptr;
+     if(state!="ready"){tts.reset();clearVoiceMemory();decoderMode.clear();state="failed";detail=e.what();voiceQueue.clear();}
+     continue;
+    }
+    std::lock_guard lock(mutex);job->state=job->cancelled?"cancelled":"failed";if(!job->cancelled)job->error=e.what();if(state!="ready"){tts.reset();clearVoiceMemory();decoderMode.clear();state="failed";detail=e.what();}}
    synthesisCancelled=nullptr;
   }
   tts.reset();if(SUCCEEDED(com))CoUninitialize();
@@ -358,7 +419,12 @@ uint64_t SpeechService::speak(Json const&r){
  impl->refreshFull();size_t active=0;for(auto const&[id,j]:impl->jobs)if(!Terminal(j->state))++active;
  if(active>=4)throw std::runtime_error("Speech queue full (four outstanding requests)");
  while(impl->jobs.size()>=32){auto it=std::find_if(impl->jobs.begin(),impl->jobs.end(),[](auto const&p){return Terminal(p.second->state);});if(it==impl->jobs.end())break;impl->jobs.erase(it);}
- auto job=std::make_shared<Job>();job->id=impl->next++;job->request=r;job->streaming=r.value("stream",false);job->paused=r.value("await_start",false);impl->jobs[job->id]=job;impl->queue.push_back(job);impl->cv.notify_all();return job->id;
+ auto job=std::make_shared<Job>();job->id=impl->next++;job->request=r;job->streaming=r.value("stream",false);job->paused=r.value("await_start",false);impl->jobs[job->id]=job;impl->queue.push_back(job);if(impl->backgroundJob) {
+  // Finish useful conditioning for this reference; preempt unrelated work.
+  auto requested=std::filesystem::u8path(r.value("voice",std::string{}));
+  auto preparing=std::filesystem::u8path(impl->backgroundJob->request.at("voice").get<std::string>());
+  if(requested!=preparing)impl->backgroundJob->cancelled=true;
+ }impl->cv.notify_all();return job->id;
 }
 Json SpeechService::poll(uint64_t id,uint64_t afterRevision){
  std::lock_guard lock(impl->mutex);impl->refreshFull();auto it=impl->jobs.find(id);if(it==impl->jobs.end())return {{"id",id},{"state","missing"}};
@@ -367,7 +433,7 @@ Json SpeechService::poll(uint64_t id,uint64_t afterRevision){
  Json cues=Json::array();
  size_t offset=afterRevision?j.cueEnds.at(size_t(afterRevision-1)):0;
  for(size_t i=offset;i<j.cues.size();++i)cues.push_back(j.cues[i]);
- return {{"id",id},{"state",j.state},{"detail",j.error},{"position",j.position},{"duration",j.duration},{"samples",j.samples},{"generation_ms",j.generationMs},{"streaming",j.streaming},{"lip_sync",j.request.value("lip_sync",std::string{})},{"stream_identity",std::to_string(GetCurrentProcessId())+":"+std::to_string(j.id)},{"finished",j.finished},{"starved",j.starved},{"revision",j.revision},{"first_audio_ms",j.firstAudioMs},{"cue_count",j.cues.size()},{"cues",std::move(cues)},{"audio_path",j.state=="ready"||j.state=="playing"||j.state=="paused"||j.state=="completed"?j.audioPath.string():std::string{}}};
+ return {{"id",id},{"state",j.state},{"detail",j.error},{"position",j.position},{"duration",j.duration},{"samples",j.samples},{"voice_prepare_ms",j.voicePrepareMs},{"voice_cache",j.voiceCache},{"generation_ms",j.generationMs},{"streaming",j.streaming},{"lip_sync",j.request.value("lip_sync",std::string{})},{"stream_identity",std::to_string(GetCurrentProcessId())+":"+std::to_string(j.id)},{"finished",j.finished},{"starved",j.starved},{"revision",j.revision},{"first_audio_ms",j.firstAudioMs},{"cue_count",j.cues.size()},{"cues",std::move(cues)},{"audio_path",j.state=="ready"||j.state=="playing"||j.state=="paused"||j.state=="completed"?j.audioPath.string():std::string{}}};
 }
 SpeechService::Clock SpeechService::clock(uint64_t id){
  std::lock_guard lock(impl->mutex);impl->refreshFull();auto it=impl->jobs.find(id);if(it==impl->jobs.end())throw std::runtime_error("Speech request was released");
@@ -386,10 +452,50 @@ void SpeechService::configure(bool stream){
  if(!MoveFileExW(temporary.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING))throw std::runtime_error("Cannot replace decoder preference");
  impl->preferredStream=stream;impl->warmupPending=true;impl->cv.notify_all();
 }
-Json SpeechService::status(){std::lock_guard lock(impl->mutex);impl->refreshFull();size_t outstanding=0;for(auto const&[id,j]:impl->jobs)if(!Terminal(j->state))++outstanding;return {{"api_version",4},{"capable",impl->capabilityReason.empty()},{"reason",impl->capabilityReason},{"full_line_lookahead",true},{"state",impl->state},{"detail",impl->detail},{"backend",BackendName},{"variant",impl->modelVariant},{"threads",2},{"warmup_ms",impl->warmupMs},{"model_load_ms",impl->modelLoadMs},{"warmup_phase",impl->warmupPhase},{"decoder_mode",impl->decoderMode},{"preferred_stream",impl->preferredStream},{"decoder_prepare_ms",impl->decoderPrepareMs},{"outstanding",outstanding}};}
+Json SpeechService::status(){std::lock_guard lock(impl->mutex);impl->refreshFull();size_t outstanding=0;for(auto const&[id,j]:impl->jobs)if(!Terminal(j->state))++outstanding;return {{"api_version",4},{"capable",impl->capabilityReason.empty()},{"reason",impl->capabilityReason},{"full_line_lookahead",true},{"state",impl->state},{"detail",impl->detail},{"backend",BackendName},{"variant",impl->modelVariant},{"threads",2},{"warmup_ms",impl->warmupMs},{"model_load_ms",impl->modelLoadMs},{"warmup_phase",impl->warmupPhase},{"decoder_mode",impl->decoderMode},{"preferred_stream",impl->preferredStream},{"decoder_prepare_ms",impl->decoderPrepareMs},{"outstanding",outstanding},{"voice_preparation",{
+#ifdef MAZZLE_CHATTERBOX_VULKAN
+ {"supported",true},
+#else
+ {"supported",false},
+#endif
+ {"pending",impl->voiceQueue.size()},{"active",bool(impl->backgroundJob)},{"completed",impl->voicePrepared},{"failed",impl->voiceFailed},{"disk_hits",impl->voiceDiskHits},{"detail",impl->voiceError}}}};}
 void SpeechService::cancel(uint64_t id){std::lock_guard lock(impl->mutex);impl->refreshFull();auto it=impl->jobs.find(id);if(it!=impl->jobs.end()&&!Terminal(it->second->state)){it->second->cancelled=true;if(it->second->state=="queued")it->second->state="cancelled";}impl->queue.erase(std::remove_if(impl->queue.begin(),impl->queue.end(),[](auto const&j){return j->cancelled.load();}),impl->queue.end());impl->refreshFull();impl->cv.notify_all();}
 void SpeechService::pause(uint64_t id,bool value){std::lock_guard lock(impl->mutex);impl->refreshFull();auto it=impl->jobs.find(id);if(it==impl->jobs.end()||Terminal(it->second->state))throw std::runtime_error("No active speech request");it->second->paused=value;impl->refreshFull();impl->cv.notify_all();}
-void SpeechService::reset(){std::lock_guard lock(impl->mutex);for(auto&[id,j]:impl->jobs)j->cancelled=true;impl->refreshFull();impl->queue.clear();impl->jobs.clear();impl->cv.notify_all();}
+void SpeechService::reset(){std::lock_guard lock(impl->mutex);++impl->backgroundEpoch;impl->voiceQueue.clear();impl->residentPaths.clear();if(impl->backgroundJob)impl->backgroundJob->cancelled=true;for(auto&[id,j]:impl->jobs)j->cancelled=true;impl->refreshFull();impl->queue.clear();impl->jobs.clear();impl->cv.notify_all();}
 
 Json SpeechService::timeline(uint64_t id){std::lock_guard lock(impl->mutex);impl->refreshFull();auto it=impl->jobs.find(id);if(it==impl->jobs.end()||(it->second->state!="ready"&&it->second->state!="playing"&&it->second->state!="paused"&&it->second->state!="completed")||it->second->visemes.is_null())throw std::runtime_error("Viseme timing is not ready");return it->second->visemes;}
 void SpeechService::release(uint64_t id){cancel(id);std::lock_guard lock(impl->mutex);impl->jobs.erase(id);}
+
+void SpeechService::prepare_voices(Json const& request){
+#ifndef MAZZLE_CHATTERBOX_VULKAN
+ throw std::runtime_error("Background voice preparation requires the Vulkan provider");
+#else
+ if(!request.is_object()||!request.contains("voices")||!request["voices"].is_array()||request["voices"].size()>256)
+  throw std::runtime_error("voices must be an array of at most 256 absolute WAV paths");
+ auto residents=request.value("resident",Json::array());
+ if(!residents.is_array()||residents.size()>64)throw std::runtime_error("resident must contain at most 64 paths");
+ auto validate=[](const Json& x){
+  if(!x.is_string())throw std::runtime_error("Voice path must be a string");
+  auto value=x.get<std::string>();
+  if(value.empty()||value.size()>32768||value.find('\0')!=std::string::npos||!std::filesystem::u8path(value).is_absolute())throw std::runtime_error("Absolute voice path required");
+  return value;
+ };
+ std::deque<std::string> pending;std::set<std::string> unique;std::set<std::filesystem::path> pinned;
+ for(auto& x:residents){auto value=validate(x);pinned.insert(std::filesystem::u8path(value));}
+ for(auto& x:request["voices"]){auto value=validate(x);if(unique.insert(value).second)pending.push_back(value);}
+ for(auto& x:residents)if(!unique.count(x.get<std::string>()))throw std::runtime_error("Resident voice must also appear in voices");
+ std::lock_guard lock(impl->mutex);
+ if(!impl->capabilityReason.empty())throw std::runtime_error(impl->capabilityReason);
+ ++impl->backgroundEpoch;
+ if(impl->backgroundJob){
+  auto active=impl->backgroundJob->request.at("voice").get<std::string>();
+  auto found=std::find(pending.begin(),pending.end(),active);
+  if(found!=pending.end()&&!impl->backgroundJob->cancelled){
+   // Incremental reference imports must not restart an included active voice.
+   pending.erase(found);impl->backgroundJob->backgroundEpoch=impl->backgroundEpoch;
+  }else impl->backgroundJob->cancelled=true;
+ }
+ impl->voiceQueue=std::move(pending);impl->residentPaths=std::move(pinned);
+ impl->cv.notify_all();
+#endif
+}

@@ -20,6 +20,8 @@ public:
 
     explicit VulkanTTS(const std::filesystem::path& assets);
     ~VulkanTTS();
+    void set_cache_directory(const std::filesystem::path& path);
+    bool last_voice_cache_hit() const;
     Voice prepare_voice(const std::filesystem::path& path);
     void warmup(const Voice& voice, bool streaming,
                 const std::function<void(const std::string&)>& progress);

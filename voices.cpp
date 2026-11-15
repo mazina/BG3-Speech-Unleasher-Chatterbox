@@ -14,7 +14,7 @@ struct VoiceStore::Impl {
  Impl(std::filesystem::path r,std::filesystem::path a):root(std::move(r)),assets(std::move(a)){std::filesystem::create_directories(root);worker=std::thread([this]{run();});}
  ~Impl(){{std::lock_guard l(mutex);stop=true;for(auto&[id,j]:jobs)j->cancelled=true;}cv.notify_all();worker.join();}
  void run(){for(;;){std::shared_ptr<Work> j;{std::unique_lock l(mutex);cv.wait(l,[&]{return stop||!queue.empty();});if(stop)return;j=queue.front();queue.pop_front();j->state="decoding";}
- try {if(j->cancelled)continue;auto audio=DecodeAudio(j->bytes,assets);if(audio.samples.empty()||audio.samples.size()>size_t(audio.rate)*30)throw std::runtime_error("Reference must contain at most 30 seconds");
+ try {if(j->cancelled)continue;auto audio=DecodeAudio(j->bytes,assets,&j->cancelled);if(j->cancelled)throw std::runtime_error("Reference decode cancelled");if(audio.samples.empty()||audio.samples.size()>size_t(audio.rate)*30)throw std::runtime_error("Reference must contain at most 30 seconds");
  auto path=root/(j->name+".wav"),tmp=root/(j->name+".partial.wav");WriteWave(tmp,audio.samples,audio.rate);
  {std::lock_guard l(mutex);if(j->cancelled){std::filesystem::remove(tmp);j->state="cancelled";}else {if(!MoveFileExW(tmp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))throw std::runtime_error("Cannot publish voice reference");j->path=path.string();j->state="ready";}}
  }catch(std::exception const&e){std::lock_guard l(mutex);j->error=e.what();j->state=j->cancelled?"cancelled":"failed";}j->bytes.clear();}}
