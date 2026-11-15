@@ -1,4 +1,5 @@
 #include "vulkan_tts.h"
+#include "voice_cache.h"
 
 #include <windows.h>
 #include <vulkan/vulkan.h>
@@ -83,6 +84,9 @@ struct VulkanTTS::Impl {
     std::vector<float> currentSpeaker;
     ggml_tensor* overridePromptTokens = nullptr;
     bool languageWarmed = false;
+    std::filesystem::path cacheDirectory;
+    std::string cacheModel;
+    bool cacheHit = false;
 
     explicit Impl(const std::filesystem::path& assets)
         : languagePath(Utf8(assets / "model/chatterbox-t3-turbo.gguf")),
@@ -297,9 +301,13 @@ struct VulkanTTS::Impl {
 
 VulkanTTS::VulkanTTS(const std::filesystem::path& assets) : impl_(std::make_unique<Impl>(assets)) {
     impl_->load();
+    impl_->cacheModel = voice_cache::model_identity(assets);
 }
 
 VulkanTTS::~VulkanTTS() = default;
+
+void VulkanTTS::set_cache_directory(const std::filesystem::path& path) { impl_->cacheDirectory=path; }
+bool VulkanTTS::last_voice_cache_hit() const { return impl_->cacheHit; }
 
 VulkanTTS::Voice VulkanTTS::prepare_voice(const std::filesystem::path& path) {
     CheckSynthesisCancelled();
@@ -309,6 +317,17 @@ VulkanTTS::Voice VulkanTTS::prepare_voice(const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary);
     if (!input.read(reinterpret_cast<char*>(payload.data()), std::streamsize(payload.size())))
         throw std::runtime_error("Cannot read reference WAV");
+    impl_->cacheHit = false;
+    std::filesystem::path cacheFile;
+    if (!impl_->cacheDirectory.empty()) {
+        cacheFile = voice_cache::path(impl_->cacheDirectory, impl_->cacheModel, payload);
+        Voice cached;
+        if (voice_cache::read(cacheFile, cached, size_t(ggml_nelements(impl_->language.builtin_speaker_emb)))) {
+            CheckSynthesisCancelled();
+            impl_->cacheHit = true;
+            return cached;
+        }
+    }
     drwav decoder;
     if (!drwav_init_memory(&decoder, payload.data(), payload.size(), nullptr))
         throw std::runtime_error("Invalid reference WAV");
@@ -375,7 +394,7 @@ VulkanTTS::Voice VulkanTTS::prepare_voice(const std::filesystem::path& path) {
     }
     // The upstream scalar CAMPPlus path matches the reference speaker
     // embedding. Its ggml graph yields different conditioning on real voices.
-    if (!campplus_embed(fbank, int(featureFrames), impl_->speakerEncoder, nullptr, voice.embedding))
+    if (!campplus_embed(fbank, int(featureFrames), impl_->speakerEncoder, nullptr, voice.embedding, CheckSynthesisCancelled))
         throw std::runtime_error("Turbo decoder speaker embedding failed");
     CheckSynthesisCancelled();
     // Match Chatterbox embed_ref: align mel pairs to the shorter prompt tensor.
@@ -385,6 +404,10 @@ VulkanTTS::Voice VulkanTTS::prepare_voice(const std::filesystem::path& path) {
         throw std::runtime_error("Turbo reference conditioning is incomplete");
     voice.promptTokens.resize(tokens);
     voice.features.resize(tokens * 2 * 80);
+    if (!voice_cache::valid(voice, size_t(ggml_nelements(impl_->language.builtin_speaker_emb))))
+        throw std::runtime_error("Invalid voice conditioning tensors");
+    CheckSynthesisCancelled();
+    if (!cacheFile.empty()) voice_cache::write(cacheFile, voice);
     return voice;
 }
 

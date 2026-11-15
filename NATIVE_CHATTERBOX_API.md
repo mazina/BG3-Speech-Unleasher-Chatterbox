@@ -1,8 +1,10 @@
 # Native Chatterbox API
 
-Requires SE native API 1.0 (introduced in commit `43ee0399`). Client bindings use native Lua lifecycle callbacks and are recreated after Lua resets; no initializer hook chaining is used.
+The v34 build requires SE native API 1.0 (introduced in commit `43ee0399`). Client bindings use native Lua lifecycle callbacks and are recreated after Lua resets; no initializer hook chaining is used.
 
-Vulkan is the default provider for the SE v34 version. Its `Status().backend` is `ggml-vulkan-language-vulkan-decoder`; CUDA and DirectML are alternate builds, not automatic fallbacks.
+The separate v33 build uses the established client initializer hook and exposes the same speech and background-conditioning API. Use the build matching the installed Script Extender major version. Both builds include persistent conditioning and bounded resident voice preparation.
+
+Vulkan is the default provider for both versions. Its `Status().backend` is `ggml-vulkan-language-vulkan-decoder`; CUDA and DirectML are alternate builds, not automatic fallbacks.
 
 `Mazzle_Speech_Unleasher_Chatterbox.dll` adds `Ext.Chatterbox` to the client Lua VM. Requires NativeModLoader and a Script Extender ABI accepted by its instruction resolver. It runs English Chatterbox Turbo in-process and sends mono audio directly to the default Windows output device through XAudio2. No Python process or speech server is used.
 
@@ -94,3 +96,15 @@ Full-line audio uses a shared XAudio2 engine and its existing completion callbac
 The Vulkan build of `Mazzle_Speech_Unleasher_Chatterbox.dll` registers the same `Ext.Chatterbox` API. Install a single DLL variant. Vulkan assets live in `NativeMods/MazzleChatterboxVulkan` and contain the Turbo T3 and S3Gen GGUFs, the default WAV, and the existing voice-import and OVR runtimes. Capability requires a discrete or integrated Vulkan 1.2 GPU with a compute queue and 16-bit storage-buffer access, plus all three model assets. `Status().backend` is `ggml-vulkan-language-vulkan-decoder`. The Vulkan driver supplies the only accelerator runtime. Inference loads on first Configure or Speak.
 
 The Vulkan build shares one model pair between full and streaming generation. Mode preparation warms the selected path on the speech worker. Streaming runs one autoregressive sequence and publishes PCM for 25-token hops with three lookahead tokens and the same final-tail, sample-clock and lip-sync contract. The decoder keeps STFT and HiFT in one Vulkan graph and reuses device scratch buffers. It retains mel and source overlap in host memory between graph stages. Reference conditioning is cached across requests. Turbo accepts zero for `cfg_weight` and `exaggeration` and these are the defaults in this variant. Audio2Face is independently installed and consumes the same held WAV or committed PCM and metadata.
+
+## Background voice conditioning (Vulkan)
+
+`Ext.Chatterbox.PrepareVoices(json)` replaces the pending background queue and resident set. Pass `{"voices":["D:/voices/example.wav"],"resident":["D:/voices/example.wav"]}`. `voices` accepts at most 256 absolute WAV paths in priority order; `resident` accepts at most 64 paths, each also present in `voices`. Duplicates are collapsed. Empty arrays cancel background preparation and clear residency. Returns no values on success or `nil, error`. This does not create speech requests or play audio. Check `Status().voice_preparation.supported` first; CUDA does not support this operation.
+
+Foreground speech reuses in-flight preparation of the same reference and preempts unrelated background preparation. Replacing the preparation queue preserves an active reference if it is still included; newly available references therefore do not restart it. Reset and shutdown cancel it. Status includes `voice_preparation` with `supported`, `pending`, `active`, cumulative `completed`, `failed`, `disk_hits`, and latest error `detail`. A bad reference fails that preparation without disabling the provider. Preparation stops polling when no work remains.
+
+Vulkan retains at most 64 non-default conditioning records in CPU memory. Resident paths are protected from eviction; other entries use least-recently-used eviction. If all entries are resident, other references remain usable through transient conditioning. The default reference is retained separately. This adds no persistent GPU allocation per voice.
+
+Conditioning survives process restarts in the provider user-data directory's `conditioning-v1` folder. Disk keys include the sample bytes' SHA-256, conditioning format revision, and model filenames, sizes and modification timestamps. Normal model replacements invalidate prior entries; replacing model bytes while preserving both size and timestamp is not detected. Memory entries use sample path, size and timestamp. Disk records validate dimensions, values and checksum; missing or invalid records are recomputed. Writes are atomic and cache-write failures do not prevent speech. No lossy conversion is applied to conditioning.
+
+`Poll(id)` additionally returns `voice_prepare_ms` and `voice_cache` (`computed`, `disk`, or `memory` after voice preparation). These isolate reference preparation from `generation_ms`.
