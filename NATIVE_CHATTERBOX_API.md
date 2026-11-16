@@ -17,7 +17,7 @@ local id, err = Ext.Chatterbox.Speak(Ext.Json.Stringify({
     -- voice = "D:/Voices/reference.wav", -- optional absolute reference WAV
 }))
 if not id then error(err) end
--- Poll from your existing runtime owner; never block the game thread.
+-- Poll from a client tick or timer callback.
 local result = Ext.Json.Parse(Ext.Chatterbox.Poll(id))
 ```
 
@@ -55,7 +55,7 @@ The plugin cancels external audio on client Lua shutdown, reinitialization, `Unl
 
 The standalone CUDA build uses FP16 language and waveform models on CUDA device zero, with CPU reference encoding and two CPU inference threads. Warmup exercises prefill lengths 32, 128, 256, and 512, single-token decoding through attention length 1025, and waveform decoding for 8, 32, 64, 128, 256, 400, and 1000 generated tokens. The older CPU/DirectML build retains its original backend.
 
-Assets and the pinned ONNX Runtime dependency live under `NativeMods/MazzleChatterboxCuda` for CUDA (`NativeMods/MazzleChatterbox` for the CPU/DirectML build). The plugin owns its resolver; no Camera Unleasher or custom Script Extender build is required. Its client initialization hook preserves the existing Audio2Face callback and rejects unknown hooks. The native DLL is process-lifetime; updates require BG3 to be closed. Diagnostics are written to `Script Extender/MazzleNativeChatterbox.log` under the game's LocalAppData directory.
+Assets and the pinned ONNX Runtime dependency live under `NativeMods/MazzleChatterboxCuda` for CUDA (`NativeMods/MazzleChatterbox` for the CPU/DirectML build). The plugin owns its resolver; no Camera Unleasher or custom Script Extender build is required. On SE v33, the client initialization hook preserves the existing Audio2Face callback and rejects unknown hooks. The native DLL is process-lifetime; updates require BG3 to be closed. Diagnostics are written to `Script Extender/MazzleNativeChatterbox.log` under the game's LocalAppData directory.
 
 ## Speech-replacement integration (API version 2)
 
@@ -63,10 +63,10 @@ API version 3 introduced these additions and includes the version 2 APIs. These 
 
 | API | Contract |
 |---|---|
-| `Speak({..., await_start=true, lip_sync="Audio2Face" or "OVR2Viseme"})` | Generates audio but holds it silently in `ready` until `Resume(id)`. `Poll(id).audio_path` exposes its retained PCM16 WAV once ready. OVR requests additionally compute timing using the bundled CPU SDK. |
+| `Speak({..., await_start=true, lip_sync="Audio2Face" or "OVR2Viseme"})` | Generates audio but holds it silently in `ready` until `Resume(id)`. `Poll(id).audio_path` exposes its retained PCM16 WAV once ready. OVR requests additionally compute timing using the OVRLipSync SDK. |
 | `Timeline(id)` | Returns the completed OVR timeline JSON (`version=1`, `mapping=sapi-22`, `ovr_viseme` labels, milliseconds), or `nil, error` if unavailable. Read separately from ordinary clock polls. |
 | `Release(id)` | Cancels and releases a request. Its temporary analysis WAV is removed after the worker relinquishes it. Terminal eviction/reset also releases files. Consumers must finish/cancel facial inference before releasing analysis audio. |
-| `InstallVoice(voiceID, audioBytes)` | Asynchronously decodes a WAV/OGG/supported BG3 WEM into a persistent PCM16 voice reference. Returns an integer setup ID. IDs permit lowercase ASCII letters, digits, hyphen and underscore, 1�100 characters. Audio is limited to 16 MiB and 30 seconds. At most four setup jobs may be outstanding. |
+| `InstallVoice(voiceID, audioBytes)` | Asynchronously decodes a WAV/OGG/supported BG3 WEM into a persistent PCM16 voice reference. Returns an integer setup ID. IDs permit lowercase ASCII letters, digits, hyphen and underscore, 1 to 100 characters. Audio is limited to 16 MiB and 30 seconds. At most four setup jobs may be outstanding. |
 | `PollVoice(setupID)` | Returns JSON with `state` (`queued`, `decoding`, `ready`, `failed`, `cancelled`, `missing`), `voice`, `path`, and `detail`. Retains up to 32 setup receipts. |
 | `Voices()` | Returns JSON mapping installed voice IDs to absolute reference WAV paths. |
 | `CancelVoiceSetup()` | Cancels queued/current setup publication; completed references remain. |
@@ -93,7 +93,7 @@ Full-line audio uses a shared XAudio2 engine and its existing completion callbac
 
 ## Vulkan provider (default)
 
-The Vulkan build of `Mazzle_Speech_Unleasher_Chatterbox.dll` registers the same `Ext.Chatterbox` API. Install a single DLL variant. Vulkan assets live in `NativeMods/MazzleChatterboxVulkan` and contain the Turbo T3 and S3Gen GGUFs, the default WAV, and the existing voice-import and OVR runtimes. Capability requires a discrete or integrated Vulkan 1.2 GPU with a compute queue and 16-bit storage-buffer access, plus all three model assets. `Status().backend` is `ggml-vulkan-language-vulkan-decoder`. The Vulkan driver supplies the only accelerator runtime. Inference loads on first Configure or Speak.
+The Vulkan build of `Mazzle_Speech_Unleasher_Chatterbox.dll` registers the same `Ext.Chatterbox` API. Install a single DLL variant. Vulkan assets live in `NativeMods/MazzleChatterboxVulkan` and contain the Turbo T3 and S3Gen GGUFs, the default reference WAV and the voice-import codebooks. OVR timing also requires the OVRLipSync runtime. Capability requires a discrete or integrated Vulkan 1.2 GPU with a compute queue and 16-bit storage-buffer access, plus all three model assets. `Status().backend` is `ggml-vulkan-language-vulkan-decoder`. The Vulkan driver supplies the only accelerator runtime. Inference loads on first Configure or Speak.
 
 The Vulkan build shares one model pair between full and streaming generation. Mode preparation warms the selected path on the speech worker. Streaming runs one autoregressive sequence and publishes PCM for 25-token hops with three lookahead tokens and the same final-tail, sample-clock and lip-sync contract. The decoder keeps STFT and HiFT in one Vulkan graph and reuses device scratch buffers. It retains mel and source overlap in host memory between graph stages. Reference conditioning is cached across requests. Turbo accepts zero for `cfg_weight` and `exaggeration` and these are the defaults in this variant. Audio2Face is independently installed and consumes the same held WAV or committed PCM and metadata.
 
