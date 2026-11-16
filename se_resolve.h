@@ -13,7 +13,7 @@ inline std::vector<Byte> ReadBytes(std::filesystem::path const& p){std::ifstream
 #include <algorithm>
 #include <cstring>
 using Byte=unsigned char;
-// Audio2Face-owned copy of the proven camera resolver; no sibling-project or DLL dependency.
+// Shared resolver code is compiled into this plugin.
 #include "vendor/camera_resolver/runtime_resolver.h"
 struct SeResolution {
  std::array<uint32_t,size_t(RuntimeResolver::Id::Count)> rva{};
