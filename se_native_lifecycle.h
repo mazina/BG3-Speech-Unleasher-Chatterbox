@@ -12,11 +12,11 @@ static void NativeStateChanged(bg3api::APIContext context,bg3api::APILuaStateEve
  try{
   if(event==bg3api::APILuaStateEvent::Loading)BindNativeState(L);
   else if(event==bg3api::APILuaStateEvent::Unloaded)nativeBoundState=nullptr;
- }catch(std::exception const& e){Log((std::string("FAILED native lifecycle: ")+e.what()).c_str());}
+ }catch(std::exception const& e){ReportStartup(std::string("FAILED native lifecycle: ")+e.what());}
 }
 static void BindExistingNativeState(void*){
  auto L=nativeEnter(bg3api::APIContext::Client);if(!L)return;
- try{BindNativeState(L);}catch(std::exception const& e){Log((std::string("FAILED native catch-up: ")+e.what()).c_str());}
+ try{BindNativeState(L);}catch(std::exception const& e){ReportStartup(std::string("FAILED native catch-up: ")+e.what());}
  nativeExit(L);
 }
 static void AttachNativeAPI(HMODULE owner){

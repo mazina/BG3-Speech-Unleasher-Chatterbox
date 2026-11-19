@@ -2,7 +2,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <windows.h>
+#include "startup_console.h"
 // Internal one-shot initialization at the existing SDL boundary. No loader,
 // companion DLL, worker or heavy initialization runs from Schedule/DllMain.
 namespace DeferredStartup {
@@ -44,14 +44,19 @@ static void** FindInitSlot(BYTE*base,SIZE_T size){
  }
  return terminated?found:nullptr;
 }
+// These diagnostics can occur before the mod can open its log file.
+static void ReportEntryIssue(const char* message) {
+    OutputDebugStringA(message);
+    WriteStartupConsole(message);
+}
 static int Deferred(unsigned flags){
  if(InterlockedCompareExchange(&started,1,0)==0){
   // Unwind only our own import entry. Other independently installed wrappers
   // keep their predecessor and do the same; never overwrite a later hook.
   DWORD old;if(VirtualProtect(initSlot,sizeof(void*),PAGE_READWRITE,&old)){
    InterlockedCompareExchangePointer(initSlot,reinterpret_cast<void*>(originalSDL),reinterpret_cast<void*>(Deferred));DWORD ignored;
-   if(!VirtualProtect(initSlot,sizeof(void*),old,&ignored))OutputDebugStringA("Native entry: import protection restoration failed");
-  }else OutputDebugStringA("Native entry: import restoration failed; one-shot guard remains active");
+   if(!VirtualProtect(initSlot,sizeof(void*),old,&ignored))ReportEntryIssue("WARNING: import protection restoration failed");
+  }else ReportEntryIssue("WARNING: import restoration failed; one-shot guard remains active");
   int result=originalSDL(flags);
   callback();
   return result;
@@ -64,9 +69,11 @@ static void Schedule(void(*initialize)()){
  auto base=reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));auto dos=reinterpret_cast<IMAGE_DOS_HEADER*>(base);
  // The OS-loaded main executable supplies valid PE headers; FindInitSlot then
  // validates every import-table access before an import can be changed.
- if(dos->e_magic!=IMAGE_DOS_SIGNATURE||dos->e_lfanew<=0||dos->e_lfanew>1024*1024)return;
+ if(dos->e_magic!=IMAGE_DOS_SIGNATURE||dos->e_lfanew<=0||dos->e_lfanew>1024*1024){
+  ReportEntryIssue("FAILED: Invalid executable header at deferred startup");return;
+ }
  auto nt=reinterpret_cast<IMAGE_NT_HEADERS64*>(base+dos->e_lfanew);initSlot=FindInitSlot(base,nt->OptionalHeader.SizeOfImage);
- if(!initSlot){OutputDebugStringA("Native entry: SDL_Init import missing, ambiguous or malformed; no hook installed");return;}
+ if(!initSlot){ReportEntryIssue("FAILED: SDL_Init import missing, ambiguous or malformed; no hook installed");return;}
  // NativeModLoader runs Init calls serially. Accept an executable predecessor
  // so each installed plugin can defer itself without knowing its peers.
  auto previous=*initSlot;MEMORY_BASIC_INFORMATION info{};
@@ -74,11 +81,13 @@ static void Schedule(void(*initialize)()){
     !VirtualQuery(previous,&info,sizeof(info))||info.State!=MEM_COMMIT||info.Type!=MEM_IMAGE||
     (info.Protect&(PAGE_GUARD|PAGE_NOACCESS))||
     !(info.Protect&(PAGE_EXECUTE|PAGE_EXECUTE_READ|PAGE_EXECUTE_READWRITE|PAGE_EXECUTE_WRITECOPY))){
-  OutputDebugStringA("Native entry: SDL_Init predecessor is not an executable image address; no hook installed");return;
+  ReportEntryIssue("FAILED: SDL_Init predecessor is not an executable image address; no hook installed");return;
  }
- originalSDL=reinterpret_cast<InitSDL>(previous);DWORD old;if(!VirtualProtect(initSlot,sizeof(void*),PAGE_READWRITE,&old))return;
+ originalSDL=reinterpret_cast<InitSDL>(previous);DWORD old;if(!VirtualProtect(initSlot,sizeof(void*),PAGE_READWRITE,&old)){
+  ReportEntryIssue("FAILED: Cannot make SDL_Init import writable");return;
+ }
  auto observed=InterlockedCompareExchangePointer(initSlot,reinterpret_cast<void*>(Deferred),previous);DWORD ignored;
- if(!VirtualProtect(initSlot,sizeof(void*),old,&ignored))OutputDebugStringA("Native entry: import protection restoration failed");
- if(observed!=previous)OutputDebugStringA("Native entry: SDL_Init import changed concurrently; no hook installed");
+ if(!VirtualProtect(initSlot,sizeof(void*),old,&ignored))ReportEntryIssue("WARNING: import protection restoration failed");
+ if(observed!=previous)ReportEntryIssue("FAILED: SDL_Init import changed concurrently; no hook installed");
 }
 }
