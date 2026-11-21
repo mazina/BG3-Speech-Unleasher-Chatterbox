@@ -126,8 +126,7 @@ struct VulkanTTS::Impl {
         CheckSynthesisCancelled();
         load_reference_weights();
         CheckSynthesisCancelled();
-        if (s3gen_preload(decoderPath, VulkanLayers) != 0)
-            throw std::runtime_error("Cannot load the Turbo decoder on Vulkan");
+        s3gen_preload_or_throw(decoderPath, VulkanLayers);
     }
 
     void load_reference_weights() {
@@ -448,12 +447,9 @@ void VulkanTTS::warmup(const Voice& voice, bool streaming,
         decoder.hift_cache_source = std::move(source);
         warm_decoder(SpeechHop * 2);
     } else {
-        for (int size : {8, 32, 64, 128, 256, 400, 1000}) warm_decoder(size);
-        // Exercise maximum shapes, then retain a normal-sized workspace rather
-        // than the worst-case warmup allocation for the entire game session.
-        // Larger real requests grow this workspace lazily as before.
-        s3gen_trim_workspace();
-        warm_decoder(400);
+        // Warm typical speech shapes. Eagerly decoding the maximum 1000
+        // tokens here triggered a Windows GPU timeout before the first line.
+        for (int size : {8, 32, 64, 128}) warm_decoder(size);
     }
 }
 
