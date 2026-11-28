@@ -10,6 +10,7 @@ struct Resolution {
  std::array<uint32_t,static_cast<size_t>(Id::Count)> rva{};
  std::array<Symbol,static_cast<size_t>(Id::Count)> symbols{};
  std::array<Form const*,static_cast<size_t>(Id::Count)> forms{};
+ bool scriptBuffer=false;
  bool fixedStringEvents=false;
  uint32_t extensionLua=0,stateLifetimeStack=0;
  uint32_t contextOffset=0;uint32_t cameraBytes=0,inputBytes=0,compiledCount=0;bool complete=false;
@@ -110,6 +111,52 @@ static bool Discover(Image const& image,Resolution& result,std::string& why, std
     if(next!=rawFunctions.end()&&form.bytes>next->BeginAddress-at)continue;
    }
    candidates[Slot(form.id)].push_back({at,&form});}
+ }
+ if(candidates[Slot(Id::LoadScript)].empty()){
+  // Identify LoadScript by both error paths, retaining the PE owner of each reference.
+  constexpr char parse[]="bg3se::lua::State::LoadScript(): Failed to parse script: ";
+  constexpr char execute[]="bg3se::lua::State::LoadScript(): Failed to execute script: ";
+  std::vector<unsigned char> diagnostics(rawFunctions.size());
+  for(size_t i=0;i<rawFunctions.size();++i){
+   auto const& f=rawFunctions[i];
+   unsigned char seen=0;
+   for(uint32_t at=f.BeginAddress;f.EndAddress-at>=7;++at){
+    auto b=image.memory.data()+at;
+    if((b[0]&0xf8)!=0x48 || b[1]!=0x8d || (b[2]&0xc7)!=5)continue;
+    uint32_t target{};
+    if(!image.SignedTarget(at+7,at+3,target))continue;
+    if(image.InSection(target,sizeof(parse),IMAGE_SCN_MEM_READ,IMAGE_SCN_MEM_EXECUTE) && image.Text(target,parse))seen|=1;
+    if(image.InSection(target,sizeof(execute),IMAGE_SCN_MEM_READ,IMAGE_SCN_MEM_EXECUTE) && image.Text(target,execute))seen|=2;
+   }
+   if(seen){
+    auto root=std::lower_bound(rawFunctions.begin(),rawFunctions.end(),owners[i],
+     [](RUNTIME_FUNCTION const& fn,uint32_t r){return fn.BeginAddress<r;});
+    diagnostics[static_cast<size_t>(root-rawFunctions.begin())]|=seen;
+   }
+  }
+  unsigned diagnosticOwners=0;
+  uint32_t loadStart=0;
+  for(size_t i=0;i<diagnostics.size();++i)if(diagnostics[i]==3){++diagnosticOwners;loadStart=rawFunctions[i].BeginAddress;}
+  if(diagnosticOwners!=1){why="LoadScript: missing or ambiguous paired diagnostic owner";return false;}
+  // Confirm the call and return conventions before selecting the Devel string view.
+  auto contains = [&](std::initializer_list<Byte> bytes) {
+   for(size_t i=0;i<rawFunctions.size();++i){
+    if(owners[i]!=loadStart)continue;
+    auto first=image.memory.begin()+rawFunctions[i].BeginAddress;
+    auto last=image.memory.begin()+rawFunctions[i].EndAddress;
+    if(std::search(first,last,bytes.begin(),bytes.end())!=last)return true;
+   }
+   return false;
+  };
+  if(!contains({0x4d,0x8b,0xd0,0x4c,0x8b,0xf2,0x48,0x89,0x54,0x24,0x50,0x4c,0x8b,0xf9}) ||
+     !contains({0x48,0x8b,0x7c,0x24,0x50,0x89,0x17,0xc6,0x47,0x04,0x01}) ||
+     !contains({0x41,0xc6,0x46,0x04,0x00}) ||
+     !contains({0x4d,0x8b,0x09,0x4d,0x8b,0x40,0x08,0x49,0x8b,0x12,0xe8})){
+   why="LoadScript: unsupported Devel argument/result ABI";return false;
+  }
+  static constexpr Form bufferForm{Id::LoadScript,0,nullptr,0,nullptr,0,nullptr,0,true};
+  candidates[Slot(Id::LoadScript)].push_back({loadStart,&bufferForm});
+  result.scriptBuffer=true;
  }
  auto relationTarget=[&](Candidate const& c,Relation const& rel,uint32_t& target){return image.SignedTarget(c.rva+rel.end,c.rva+rel.offset,target);};
  // Constraint propagation resolves repeated getter templates through their

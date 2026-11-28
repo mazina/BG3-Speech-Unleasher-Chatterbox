@@ -17,6 +17,7 @@ using Byte=unsigned char;
 #include "vendor/camera_resolver/runtime_resolver.h"
 struct SeResolution {
  std::array<uint32_t,size_t(RuntimeResolver::Id::Count)> rva{};
+ bool scriptBuffer=false;
  uint32_t timestamp=0,imageSize=0;
 };
 inline SeResolution ResolveSe(std::filesystem::path const& path) {
@@ -40,6 +41,6 @@ inline SeResolution ResolveSe(std::filesystem::path const& path) {
  constexpr Name bindings[]={{Id::LoadScript,"State::LoadScript"},{Id::SetTop,"lua_settop"},{Id::PushString,"lua_pushstring"},{Id::PushClosure,"lua_pushcclosure"},{Id::SetTable,"lua_settable"},{Id::CheckStack,"lua_checkstack"},{Id::Index,"index2addr"},{Id::ToLString,"lua_tolstring"}};
  Resolution resolved;std::string why;
  if(!ValidateImage(image,why)||!Discover(image,resolved,why,bindings))throw std::runtime_error("Chatterbox binding resolver: "+why);
- SeResolution out;out.rva=resolved.rva;out.timestamp=nt.FileHeader.TimeDateStamp;out.imageSize=nt.OptionalHeader.SizeOfImage;
+ SeResolution out;out.rva=resolved.rva;out.scriptBuffer=resolved.scriptBuffer;out.timestamp=nt.FileHeader.TimeDateStamp;out.imageSize=nt.OptionalHeader.SizeOfImage;
  return out;
 }

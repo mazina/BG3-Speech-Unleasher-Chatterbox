@@ -52,7 +52,18 @@ static int Voices(void*L){return Safe(L,[&]{PushText(L,voices->list().dump());re
 static int InstallVoice(void*L){return Safe(L,[&]{auto name=String(L,1),bytes=String(L,2);PushInt(L,voices->install(std::string(name),{reinterpret_cast<uint8_t const*>(bytes.data()),bytes.size()}));return 1;});}
 static int PollVoice(void*L){return Safe(L,[&]{PushText(L,voices->poll(Integer(L,1)).dump());return 1;});}
 static int CancelVoiceSetup(void*L){return Safe(L,[&]{voices->reset();return 0;});}
-static OptionalInt Load(void*state,char const*text){auto code=Borrow(text),name=Borrow("NativeChatterboxBindings");OptionalInt ret{};Se<OptionalInt*(*)(void*,OptionalInt*,SeString const*,SeString const*,int)>(RVA_LoadScript)(state,&ret,&code,&name,0);return ret;}
+static bool useScriptBuffer;
+static OptionalInt Load(void*state,char const*text){
+ if (useScriptBuffer) {
+    struct ScriptBuffer { const char* data; size_t size; };
+    constexpr char label[] = "NativeChatterboxBindings";
+    ScriptBuffer code{text, strlen(text)}, name{label, sizeof(label)-1};
+    OptionalInt result{};
+    Se<OptionalInt*(*)(void*, OptionalInt*, const ScriptBuffer*, const ScriptBuffer*, int)>(RVA_LoadScript)(
+        state, &result, &code, &name, 0);
+    return result;
+ }
+ auto code=Borrow(text),name=Borrow("NativeChatterboxBindings");OptionalInt ret{};Se<OptionalInt*(*)(void*,OptionalInt*,SeString const*,SeString const*,int)>(RVA_LoadScript)(state,&ret,&code,&name,0);return ret;}
 static void Bind(void*L,char const*n,int(*fn)(void*)){PushText(L,n);Se<void(*)(void*,int(*)(void*),int)>(RVA_PushClosure)(L,fn,0);Se<void(*)(void*,int)>(RVA_SetTable)(L,-3);}
 static void InitializeState(lua_State* L){service->reset();voices->reset();void* state=Field<void*>(reinterpret_cast<Byte*>(L)-2*sizeof(void*),0);int top=Top(L);if(!Se<int(*)(void*,int)>(RVA_CheckStack)(L,64)){throw std::runtime_error("Failed to reserve Lua binding stack");}try{auto r=Load(state,"local a={};rawset(Ext,'Chatterbox',a);return a");if(!r.hasValue||r.value!=1)throw std::runtime_error("Cannot create native API table");Bind(L,"Status",Status);Bind(L,"Speak",Speak);Bind(L,"Poll",Poll);Bind(L,"Clock",Clock);Bind(L,"Configure",Configure);Bind(L,"PrepareVoices",PrepareVoices);Bind(L,"Cancel",Cancel);Bind(L,"StopAll",StopAll);Bind(L,"Pause",Pause);Bind(L,"Resume",Resume);Bind(L,"Release",Release);Bind(L,"Timeline",Timeline);Bind(L,"Voices",Voices);Bind(L,"InstallVoice",InstallVoice);Bind(L,"PollVoice",PollVoice);Bind(L,"CancelVoiceSetup",CancelVoiceSetup);auto cleanup=Load(state,"Ext.Events.Shutdown:Subscribe(function() Ext.Chatterbox.StopAll() end); Ext.Events.GameStateChanged:Subscribe(function(e) if tostring(e.ToState) == \"UnloadLevel\" or tostring(e.ToState) == \"Disconnect\" then Ext.Chatterbox.StopAll() end end)");if(!cleanup.hasValue)throw std::runtime_error("Cannot register speech cleanup handlers");ReportStartup("LOADED: Client Chatterbox API initialized");}catch(...){SetTop(L,top);throw;}SetTop(L,top);}
 #include "se_native_lifecycle.h"
@@ -65,7 +76,7 @@ static void Start(){HMODULE pinned{};if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX
  auto assets=nativeMods/"MazzleChatterbox";
 #endif
  RuntimeModule::Finder finder;bool ambiguous=false;auto candidate=RuntimeModule::WaitForModule(finder,ambiguous,[]{Sleep(100);});if(ambiguous)throw std::runtime_error("Multiple standalone Script Extender modules found; no hooks installed");if(!candidate.module)throw std::runtime_error("Script Extender module unavailable after 60 seconds at deferred SDL startup; no hooks installed");auto resolved=ResolveSe(candidate.path);seBase=reinterpret_cast<Byte*>(candidate.module);auto dos=reinterpret_cast<IMAGE_DOS_HEADER*>(seBase);auto nt=reinterpret_cast<IMAGE_NT_HEADERS64*>(seBase+dos->e_lfanew);if(nt->FileHeader.TimeDateStamp!=resolved.timestamp||nt->OptionalHeader.SizeOfImage!=resolved.imageSize)throw std::runtime_error("Loaded SE image differs from resolved file");using namespace RuntimeResolver;
- rvaToLString=resolved.rva[Slot(Id::ToLString)];RVA_LoadScript=resolved.rva[Slot(Id::LoadScript)];RVA_SetTop=resolved.rva[Slot(Id::SetTop)];RVA_Index=resolved.rva[Slot(Id::Index)];RVA_PushString=resolved.rva[Slot(Id::PushString)];RVA_PushClosure=resolved.rva[Slot(Id::PushClosure)];RVA_SetTable=resolved.rva[Slot(Id::SetTable)];RVA_CheckStack=resolved.rva[Slot(Id::CheckStack)];
+ useScriptBuffer=resolved.scriptBuffer; rvaToLString=resolved.rva[Slot(Id::ToLString)];RVA_LoadScript=resolved.rva[Slot(Id::LoadScript)];RVA_SetTop=resolved.rva[Slot(Id::SetTop)];RVA_Index=resolved.rva[Slot(Id::Index)];RVA_PushString=resolved.rva[Slot(Id::PushString)];RVA_PushClosure=resolved.rva[Slot(Id::PushClosure)];RVA_SetTable=resolved.rva[Slot(Id::SetTable)];RVA_CheckStack=resolved.rva[Slot(Id::CheckStack)];
  auto data=root/"Mazzle_Lib"/"ScriptExtender"/"chatterbox";
  voices=new VoiceStore(data/"voices",assets);
  service=new SpeechService(assets,data);
