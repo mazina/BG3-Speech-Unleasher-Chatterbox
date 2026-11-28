@@ -2,6 +2,8 @@
 #include "voice_cache.h"
 
 #include <windows.h>
+#include <delayimp.h>
+#include <atomic>
 #include <vulkan/vulkan.h>
 #include <algorithm>
 #include <cmath>
@@ -20,6 +22,37 @@
 #include "tts-cpp/chatterbox/s3gen_pipeline.h"
 #include "voice_encoder.h"
 #include "voice_features.h"
+
+namespace {
+// ggml imports Vulkan through this module's delay-import table. Keep the
+// selected loader resident for the lifetime of its cached entry points.
+std::atomic<HMODULE> speechLoader{nullptr};
+
+HMODULE LoadSpeechVulkan(const std::filesystem::path& assets) {
+    static const HMODULE loader = [&] {
+        const bool privateLoader = GetModuleHandleW(L"bg3.exe") == GetModuleHandleW(nullptr);
+        const auto path = privateLoader
+            ? std::filesystem::absolute(assets / L"MazzleChatterboxVulkanLoader.dll")
+            : std::filesystem::path(L"vulkan-1.dll");
+        const DWORD flags = LOAD_LIBRARY_SEARCH_SYSTEM32 | (privateLoader ? LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR : 0);
+        HMODULE module = LoadLibraryExW(path.c_str(), nullptr, flags);
+        if (!module) throw std::runtime_error(privateLoader
+            ? "Cannot load MazzleChatterboxVulkanLoader.dll from the Chatterbox runtime"
+            : "Cannot load the system Vulkan loader");
+        speechLoader.store(module);
+        return module;
+    }();
+    return loader;
+}
+
+FARPROC WINAPI SelectSpeechVulkan(unsigned event, PDelayLoadInfo info) {
+    if (event == dliNotePreLoadLibrary && _stricmp(info->szDll, "vulkan-1.dll") == 0)
+        return reinterpret_cast<FARPROC>(speechLoader.load());
+    return nullptr;
+}
+}
+
+extern "C" const PfnDliHook __pfnDliNotifyHook2 = SelectSpeechVulkan;
 
 namespace mazzle {
 namespace t3 = tts_cpp::chatterbox::detail;
@@ -52,9 +85,7 @@ std::string VulkanCapability(const std::filesystem::path& assets) {
         CheckModel(assets / "model/chatterbox-t3-turbo.gguf");
         CheckModel(assets / "model/chatterbox-s3gen.gguf");
         CheckModel(assets / "model/default_voice.wav");
-        HMODULE loader = LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (!loader) return "Vulkan loader is missing";
-        // Keep the system loader resident so the delayed import resolves to it.
+        HMODULE loader = LoadSpeechVulkan(assets);
         const auto enumerateVersion = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
             GetProcAddress(loader, "vkEnumerateInstanceVersion"));
         if (!GetProcAddress(loader, "vkGetInstanceProcAddr") || !enumerateVersion)
@@ -299,6 +330,7 @@ struct VulkanTTS::Impl {
 };
 
 VulkanTTS::VulkanTTS(const std::filesystem::path& assets) : impl_(std::make_unique<Impl>(assets)) {
+    LoadSpeechVulkan(assets);
     impl_->load();
     impl_->cacheModel = voice_cache::model_identity(assets);
 }
