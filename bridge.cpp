@@ -17,9 +17,12 @@
 #pragma comment(lib,"uuid.lib")
 static Byte* seBase;static HINSTANCE module;static std::atomic_flag started=ATOMIC_FLAG_INIT;static SpeechService* service;static FILE* logFile;static std::mutex& LogMutex(){static std::mutex value;return value;}
 static void Log(std::string const&text){std::lock_guard lock(LogMutex());if(logFile){fprintf(logFile,"%llu %s\n",GetTickCount64(),text.c_str());fflush(logFile);}}
+static constexpr char ChatterboxVersion[] = "1.1.0";
+
 static void ReportStartup(const std::string& message) {
-    WriteStartupConsole(message.c_str());
-    Log(message);
+    const std::string versionedMessage = std::string("v") + ChatterboxVersion + " " + message;
+    WriteStartupConsole(versionedMessage.c_str());
+    Log(versionedMessage);
 }
 
 template<class T>T& Field(void*p,size_t offset){return *reinterpret_cast<T*>(static_cast<Byte*>(p)+offset);}
