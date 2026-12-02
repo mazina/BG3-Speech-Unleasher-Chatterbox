@@ -8,9 +8,7 @@ void runStreaming(std::shared_ptr<Job> const& job, Generate&& generate,
     const auto started = GetTickCount64();
     const auto path = data / "audio" / (std::to_string(GetCurrentProcessId()) + "-" + std::to_string(job->id) + ".pcm");
     const auto identity = std::to_string(GetCurrentProcessId()) + ":" + std::to_string(job->id);
-    { std::lock_guard lock(mutex); job->audioPath = path; }
-    std::ofstream output(path, std::ios::binary | std::ios::trunc);
-    if (!output) throw std::runtime_error("Cannot create streaming analysis audio");
+    std::ofstream output;
     auto publish = [&](uint64_t samples, bool finished) {
         auto temporary = path; temporary += ".json.tmp";
         auto target = path; target += ".json";
@@ -23,7 +21,12 @@ void runStreaming(std::shared_ptr<Job> const& job, Generate&& generate,
             Sleep(5u << attempt);
         }
     };
-    publish(0, false);
+    if (job->request.value("stream_audio_file", true)) {
+        { std::lock_guard lock(mutex); job->audioPath = path; }
+        output.open(path, std::ios::binary | std::ios::trunc);
+        if (!output) throw std::runtime_error("Cannot create streaming analysis audio");
+        publish(0, false);
+    }
     std::thread playback([&] {
         HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         ComPtr<IXAudio2> engine;
@@ -111,9 +114,11 @@ void runStreaming(std::shared_ptr<Job> const& job, Generate&& generate,
             }
             samples+=chunk->pcm.size();
             if (samples>48000*600) throw std::runtime_error("Streaming speech exceeds ten minutes");
-            output.write(reinterpret_cast<char const*>(chunk->pcm.data()),chunk->pcm.size()*sizeof(int16_t));
-            output.flush();if (!output) throw std::runtime_error("Streaming analysis write failed");
-            publish(samples,final);
+            if (output.is_open()) {
+                output.write(reinterpret_cast<char const*>(chunk->pcm.data()),chunk->pcm.size()*sizeof(int16_t));
+                output.flush();if (!output) throw std::runtime_error("Streaming analysis write failed");
+                publish(samples,final);
+            }
             { std::lock_guard lock(mutex);
               job->samples=samples;job->duration=double(samples)/48000;
               for (auto const& cue:cues) job->cues.push_back(cue);
