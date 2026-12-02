@@ -17,7 +17,7 @@
 #pragma comment(lib,"uuid.lib")
 static Byte* seBase;static HINSTANCE module;static std::atomic_flag started=ATOMIC_FLAG_INIT;static SpeechService* service;static FILE* logFile;static std::mutex& LogMutex(){static std::mutex value;return value;}
 static void Log(std::string const&text){std::lock_guard lock(LogMutex());if(logFile){fprintf(logFile,"%llu %s\n",GetTickCount64(),text.c_str());fflush(logFile);}}
-static constexpr char ChatterboxVersion[] = "1.1.0";
+static constexpr char ChatterboxVersion[] = "1.1.1";
 
 static void ReportStartup(const std::string& message) {
     const std::string versionedMessage = std::string("v") + ChatterboxVersion + " " + message;

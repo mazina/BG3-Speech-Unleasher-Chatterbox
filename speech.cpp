@@ -433,12 +433,13 @@ SpeechService::~SpeechService()=default;
 uint64_t SpeechService::speak(Json const&r){
  if(!r.is_object()||!r.contains("text")||!r["text"].is_string())throw std::runtime_error("text string required");
  auto text=r["text"].get<std::string>();if(text.empty()||text.size()>2000||text.find('\0')!=std::string::npos)throw std::runtime_error("text must contain 1-2000 UTF-8 bytes without NUL");
- for(auto const&[key,value]:r.items())if(key!="text"&&key!="voice"&&key!="volume"&&key!="max_tokens"&&key!="temperature"&&key!="exaggeration"&&key!="cfg_weight"&&key!="seed"&&key!="await_start"&&key!="lip_sync"&&key!="stream")throw std::runtime_error("Unknown option: "+key);
+ for(auto const&[key,value]:r.items())if(key!="text"&&key!="voice"&&key!="volume"&&key!="max_tokens"&&key!="temperature"&&key!="exaggeration"&&key!="cfg_weight"&&key!="seed"&&key!="await_start"&&key!="lip_sync"&&key!="stream"&&key!="stream_audio_file")throw std::runtime_error("Unknown option: "+key);
  if(r.contains("voice")&&(!r["voice"].is_string()||r["voice"].get<std::string>().find('\0')!=std::string::npos))throw std::runtime_error("voice must be a WAV path string");
  auto number=[&](char const*k,double low,double high){if(r.contains(k)&&(!r[k].is_number()||!std::isfinite(r[k].get<double>())||r[k].get<double>()<low||r[k].get<double>()>high))throw std::runtime_error(std::string("Invalid ")+k);};
  number("volume",0,1);number("temperature",0.05,2);number("exaggeration",0,1);number("cfg_weight",0,1);number("max_tokens",1,1000);number("seed",0,4294967295.0);
  for(auto k:{"max_tokens","seed"})if(r.contains(k)&&!r[k].is_number_integer())throw std::runtime_error(std::string(k)+" must be an integer");
  if(r.contains("stream")&&!r["stream"].is_boolean())throw std::runtime_error("stream must be boolean");
+ if(r.contains("stream_audio_file")&&!r["stream_audio_file"].is_boolean())throw std::runtime_error("stream_audio_file must be boolean");
  if(r.contains("await_start")&&!r["await_start"].is_boolean())throw std::runtime_error("await_start must be boolean");
  if(r.contains("lip_sync")&&(!r["lip_sync"].is_string()||(r["lip_sync"]!="Audio2Face"&&r["lip_sync"]!="OVR2Viseme")))throw std::runtime_error("Invalid lip_sync");
  std::lock_guard lock(impl->mutex);
@@ -480,7 +481,7 @@ void SpeechService::configure(bool stream){
  if(!MoveFileExW(temporary.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING))throw std::runtime_error("Cannot replace decoder preference");
  impl->preferredStream=stream;impl->warmupPending=true;impl->cv.notify_all();
 }
-Json SpeechService::status(){std::lock_guard lock(impl->mutex);impl->refreshFull();size_t outstanding=0;for(auto const&[id,j]:impl->jobs)if(!Terminal(j->state))++outstanding;return {{"api_version",4},{"capable",impl->capabilityReason.empty() && !impl->deviceLost},{"reason",impl->deviceLost ? impl->detail : impl->capabilityReason},{"full_line_lookahead",true},{"state",impl->state},{"detail",impl->detail},{"backend",BackendName},{"variant",impl->modelVariant},{"threads",2},{"warmup_ms",impl->warmupMs},{"model_load_ms",impl->modelLoadMs},{"warmup_phase",impl->warmupPhase},{"decoder_mode",impl->decoderMode},{"preferred_stream",impl->preferredStream},{"decoder_prepare_ms",impl->decoderPrepareMs},{"outstanding",outstanding},{"voice_preparation",{
+Json SpeechService::status(){std::lock_guard lock(impl->mutex);impl->refreshFull();size_t outstanding=0;for(auto const&[id,j]:impl->jobs)if(!Terminal(j->state))++outstanding;return {{"api_version",4},{"capable",impl->capabilityReason.empty() && !impl->deviceLost},{"reason",impl->deviceLost ? impl->detail : impl->capabilityReason},{"full_line_lookahead",true},{"optional_stream_audio_file",true},{"state",impl->state},{"detail",impl->detail},{"backend",BackendName},{"variant",impl->modelVariant},{"threads",2},{"warmup_ms",impl->warmupMs},{"model_load_ms",impl->modelLoadMs},{"warmup_phase",impl->warmupPhase},{"decoder_mode",impl->decoderMode},{"preferred_stream",impl->preferredStream},{"decoder_prepare_ms",impl->decoderPrepareMs},{"outstanding",outstanding},{"voice_preparation",{
 #ifdef MAZZLE_CHATTERBOX_VULKAN
  {"supported",true},
 #else
