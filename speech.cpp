@@ -188,7 +188,7 @@ std::string VoiceKey(const std::filesystem::path& path, uintmax_t size) {
 bool Terminal(std::string const&s){return s=="completed"||s=="cancelled"||s=="failed";}
 }
 struct SpeechService::Impl {
- std::filesystem::path assets,data;
+ std::filesystem::path assets,data,gameData;
  std::mutex mutex; std::condition_variable cv;
  std::deque<std::shared_ptr<Job>> queue;
  std::map<uint64_t,std::shared_ptr<Job>> jobs;
@@ -211,7 +211,7 @@ struct SpeechService::Impl {
   if(deviceLost)throw std::runtime_error(detail);
  }
  std::string state="idle",detail,modelVariant,warmupPhase; double warmupMs=0,modelLoadMs=0,decoderPrepareMs=0;std::string decoderMode; std::atomic_bool warmupCancelled=false;
- Impl(std::filesystem::path path,std::filesystem::path d):assets(std::move(path)),data(std::move(d)),capabilityReason(CheckCapability(assets)){
+ Impl(std::filesystem::path path,std::filesystem::path d,std::filesystem::path root):assets(std::move(path)),data(std::move(d)),gameData(std::move(root)),capabilityReason(CheckCapability(assets)){
   if(!capabilityReason.empty()){state="unavailable";detail=capabilityReason;}
   if(data.empty())data=std::filesystem::temp_directory_path()/"MazzleChatterbox";std::filesystem::create_directories(data/"audio");{std::ifstream settings(data/"runtime.json");if(settings){auto config=Json::parse(settings,nullptr,false);if(config.is_object()&&config.contains("stream")&&config["stream"].is_boolean())preferredStream=config["stream"].get<bool>();}}if(capabilityReason.empty())worker=std::thread([this]{run();});}
  ~Impl(){ {std::lock_guard lock(mutex);stopping=true;warmupCancelled=true;if(backgroundJob)backgroundJob->cancelled=true;for(auto&[id,j]:jobs)j->cancelled=true;refreshFull();}cv.notify_all();if(worker.joinable())worker.join();jobs.clear();queue.clear();if(fullMaster)fullMaster->DestroyVoice();fullEngine.Reset();}
@@ -387,7 +387,7 @@ struct SpeechService::Impl {
     {std::lock_guard lock(mutex);job->generationMs=double(GetTickCount64()-start);job->samples=audio.samples.size();job->duration=double(job->samples)/audio.sample_rate;job->finished=true;}
     if(job->request.value("await_start",false)){
      auto path=data/"audio"/(std::to_string(GetCurrentProcessId())+"-"+std::to_string(job->id)+".wav");
-     job->audioPath=path;WriteWave(path,audio.samples,audio.sample_rate);
+     job->audioPath=path;WriteWave(path,audio.samples,audio.sample_rate,gameData,job->request.value("cinematic_slot",0));
      if(job->request.value("lip_sync",std::string{})=="OVR2Viseme")job->visemes=AnalyzeVisemes(audio.samples,audio.sample_rate,assets);
     }
     prepareFull(job,std::move(audio.samples),audio.sample_rate);
@@ -428,12 +428,12 @@ struct SpeechService::Impl {
   tts.reset();if(SUCCEEDED(com))CoUninitialize();
  }
 };
-SpeechService::SpeechService(std::filesystem::path assets,std::filesystem::path data):impl(std::make_unique<Impl>(std::move(assets),std::move(data))){}
+SpeechService::SpeechService(std::filesystem::path assets,std::filesystem::path data,std::filesystem::path gameData):impl(std::make_unique<Impl>(std::move(assets),std::move(data),std::move(gameData))){}
 SpeechService::~SpeechService()=default;
 uint64_t SpeechService::speak(Json const&r){
  if(!r.is_object()||!r.contains("text")||!r["text"].is_string())throw std::runtime_error("text string required");
  auto text=r["text"].get<std::string>();if(text.empty()||text.size()>2000||text.find('\0')!=std::string::npos)throw std::runtime_error("text must contain 1-2000 UTF-8 bytes without NUL");
- for(auto const&[key,value]:r.items())if(key!="text"&&key!="voice"&&key!="volume"&&key!="max_tokens"&&key!="temperature"&&key!="exaggeration"&&key!="cfg_weight"&&key!="seed"&&key!="await_start"&&key!="lip_sync"&&key!="stream"&&key!="stream_audio_file")throw std::runtime_error("Unknown option: "+key);
+ for(auto const&[key,value]:r.items())if(key!="text"&&key!="voice"&&key!="volume"&&key!="max_tokens"&&key!="temperature"&&key!="exaggeration"&&key!="cfg_weight"&&key!="seed"&&key!="await_start"&&key!="lip_sync"&&key!="stream"&&key!="stream_audio_file"&&key!="cinematic_slot")throw std::runtime_error("Unknown option: "+key);
  if(r.contains("voice")&&(!r["voice"].is_string()||r["voice"].get<std::string>().find('\0')!=std::string::npos))throw std::runtime_error("voice must be a WAV path string");
  auto number=[&](char const*k,double low,double high){if(r.contains(k)&&(!r[k].is_number()||!std::isfinite(r[k].get<double>())||r[k].get<double>()<low||r[k].get<double>()>high))throw std::runtime_error(std::string("Invalid ")+k);};
  number("volume",0,1);number("temperature",0.05,2);number("exaggeration",0,1);number("cfg_weight",0,1);number("max_tokens",1,1000);number("seed",0,4294967295.0);
@@ -441,6 +441,12 @@ uint64_t SpeechService::speak(Json const&r){
  if(r.contains("stream")&&!r["stream"].is_boolean())throw std::runtime_error("stream must be boolean");
  if(r.contains("stream_audio_file")&&!r["stream_audio_file"].is_boolean())throw std::runtime_error("stream_audio_file must be boolean");
  if(r.contains("await_start")&&!r["await_start"].is_boolean())throw std::runtime_error("await_start must be boolean");
+ if(r.contains("cinematic_slot")){
+  auto const& slot=r["cinematic_slot"];
+  if(impl->gameData.empty()||!r.value("await_start",false)||r.value("stream",false)
+     ||!slot.is_number_integer()||slot<1||slot>130)
+   throw std::runtime_error("cinematic_slot requires held full audio and an integer slot from 1 to 130");
+ }
  if(r.contains("lip_sync")&&(!r["lip_sync"].is_string()||(r["lip_sync"]!="Audio2Face"&&r["lip_sync"]!="OVR2Viseme")))throw std::runtime_error("Invalid lip_sync");
  std::lock_guard lock(impl->mutex);
  impl->requireAvailable();
@@ -462,7 +468,7 @@ Json SpeechService::poll(uint64_t id,uint64_t afterRevision){
  Json cues=Json::array();
  size_t offset=afterRevision?j.cueEnds.at(size_t(afterRevision-1)):0;
  for(size_t i=offset;i<j.cues.size();++i)cues.push_back(j.cues[i]);
- return {{"id",id},{"state",j.state},{"detail",j.error},{"position",j.position},{"duration",j.duration},{"samples",j.samples},{"voice_prepare_ms",j.voicePrepareMs},{"voice_cache",j.voiceCache},{"generation_ms",j.generationMs},{"streaming",j.streaming},{"lip_sync",j.request.value("lip_sync",std::string{})},{"stream_identity",std::to_string(GetCurrentProcessId())+":"+std::to_string(j.id)},{"finished",j.finished},{"starved",j.starved},{"revision",j.revision},{"first_audio_ms",j.firstAudioMs},{"cue_count",j.cues.size()},{"cues",std::move(cues)},{"audio_path",j.state=="ready"||j.state=="playing"||j.state=="paused"||j.state=="completed"?j.audioPath.string():std::string{}}};
+ return {{"id",id},{"state",j.state},{"detail",j.error},{"position",j.position},{"duration",j.duration},{"samples",j.samples},{"voice_prepare_ms",j.voicePrepareMs},{"voice_cache",j.voiceCache},{"generation_ms",j.generationMs},{"streaming",j.streaming},{"lip_sync",j.request.value("lip_sync",std::string{})},{"stream_identity",std::to_string(GetCurrentProcessId())+":"+std::to_string(j.id)},{"finished",j.finished},{"starved",j.starved},{"revision",j.revision},{"first_audio_ms",j.firstAudioMs},{"cue_count",j.cues.size()},{"cues",std::move(cues)},{"cinematic_file",j.state=="ready" && j.request.contains("cinematic_slot")?CinematicFile(j.request.at("cinematic_slot").get<int>()):std::string{}},{"audio_path",j.state=="ready"||j.state=="playing"||j.state=="paused"||j.state=="completed"?j.audioPath.string():std::string{}}};
 }
 SpeechService::Clock SpeechService::clock(uint64_t id){
  std::lock_guard lock(impl->mutex);impl->refreshFull();auto it=impl->jobs.find(id);if(it==impl->jobs.end())throw std::runtime_error("Speech request was released");
@@ -481,7 +487,7 @@ void SpeechService::configure(bool stream){
  if(!MoveFileExW(temporary.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING))throw std::runtime_error("Cannot replace decoder preference");
  impl->preferredStream=stream;impl->warmupPending=true;impl->cv.notify_all();
 }
-Json SpeechService::status(){std::lock_guard lock(impl->mutex);impl->refreshFull();size_t outstanding=0;for(auto const&[id,j]:impl->jobs)if(!Terminal(j->state))++outstanding;return {{"api_version",4},{"capable",impl->capabilityReason.empty() && !impl->deviceLost},{"reason",impl->deviceLost ? impl->detail : impl->capabilityReason},{"full_line_lookahead",true},{"optional_stream_audio_file",true},{"state",impl->state},{"detail",impl->detail},{"backend",BackendName},{"variant",impl->modelVariant},{"threads",2},{"warmup_ms",impl->warmupMs},{"model_load_ms",impl->modelLoadMs},{"warmup_phase",impl->warmupPhase},{"decoder_mode",impl->decoderMode},{"preferred_stream",impl->preferredStream},{"decoder_prepare_ms",impl->decoderPrepareMs},{"outstanding",outstanding},{"voice_preparation",{
+Json SpeechService::status(){std::lock_guard lock(impl->mutex);impl->refreshFull();size_t outstanding=0;for(auto const&[id,j]:impl->jobs)if(!Terminal(j->state))++outstanding;return {{"api_version",4},{"capable",impl->capabilityReason.empty() && !impl->deviceLost},{"reason",impl->deviceLost ? impl->detail : impl->capabilityReason},{"full_line_lookahead",true},{"optional_stream_audio_file",true},{"cinematic_wem",!impl->gameData.empty()},{"state",impl->state},{"detail",impl->detail},{"backend",BackendName},{"variant",impl->modelVariant},{"threads",2},{"warmup_ms",impl->warmupMs},{"model_load_ms",impl->modelLoadMs},{"warmup_phase",impl->warmupPhase},{"decoder_mode",impl->decoderMode},{"preferred_stream",impl->preferredStream},{"decoder_prepare_ms",impl->decoderPrepareMs},{"outstanding",outstanding},{"voice_preparation",{
 #ifdef MAZZLE_CHATTERBOX_VULKAN
  {"supported",true},
 #else

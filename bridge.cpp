@@ -17,7 +17,7 @@
 #pragma comment(lib,"uuid.lib")
 static Byte* seBase;static HINSTANCE module;static std::atomic_flag started=ATOMIC_FLAG_INIT;static SpeechService* service;static FILE* logFile;static std::mutex& LogMutex(){static std::mutex value;return value;}
 static void Log(std::string const&text){std::lock_guard lock(LogMutex());if(logFile){fprintf(logFile,"%llu %s\n",GetTickCount64(),text.c_str());fflush(logFile);}}
-static constexpr char ChatterboxVersion[] = "1.1.1";
+static constexpr char ChatterboxVersion[] = "1.2.0";
 
 static void ReportStartup(const std::string& message) {
     const std::string versionedMessage = std::string("v") + ChatterboxVersion + " " + message;
@@ -82,7 +82,9 @@ static void Start(){HMODULE pinned{};if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX
  useScriptBuffer=resolved.scriptBuffer; rvaToLString=resolved.rva[Slot(Id::ToLString)];RVA_LoadScript=resolved.rva[Slot(Id::LoadScript)];RVA_SetTop=resolved.rva[Slot(Id::SetTop)];RVA_Index=resolved.rva[Slot(Id::Index)];RVA_PushString=resolved.rva[Slot(Id::PushString)];RVA_PushClosure=resolved.rva[Slot(Id::PushClosure)];RVA_SetTable=resolved.rva[Slot(Id::SetTable)];RVA_CheckStack=resolved.rva[Slot(Id::CheckStack)];
  auto data=root/"Mazzle_Lib"/"ScriptExtender"/"chatterbox";
  voices=new VoiceStore(data/"voices",assets);
- service=new SpeechService(assets,data);
+ auto exe=std::filesystem::path(RuntimeModule::ModulePath(nullptr));
+ auto gameData=exe.is_absolute()?exe.parent_path().parent_path()/"Data":std::filesystem::path{};
+ service=new SpeechService(assets,data,gameData);
  AttachNativeAPI(candidate.module);
  Log("Native Chatterbox initialized");
 

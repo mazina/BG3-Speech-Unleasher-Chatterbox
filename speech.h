@@ -6,7 +6,7 @@ using Json=nlohmann::json;
 class SpeechService {
  struct Impl; std::unique_ptr<Impl> impl;
 public:
- explicit SpeechService(std::filesystem::path assets, std::filesystem::path data = {});
+ explicit SpeechService(std::filesystem::path assets, std::filesystem::path data = {}, std::filesystem::path gameData = {});
  ~SpeechService();
  uint64_t speak(Json const& request);
  Json poll(uint64_t id, uint64_t afterRevision = 0);

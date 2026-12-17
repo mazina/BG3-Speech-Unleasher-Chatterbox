@@ -2,13 +2,50 @@
 #include <fstream>
 #include <algorithm>
 #include "native_audio.h"
-void WriteWave(std::filesystem::path const& p,std::span<float const> samples,int rate){
- if(samples.empty()||samples.size()>size_t(rate)*60)throw std::runtime_error("Invalid waveform duration");
- std::ofstream f(p,std::ios::binary|std::ios::trunc);if(!f)throw std::runtime_error("Cannot write local speech WAV");
- auto u16=[&](uint16_t n){f.write(reinterpret_cast<char*>(&n),2);};auto u32=[&](uint32_t n){f.write(reinterpret_cast<char*>(&n),4);};
- f.write("RIFF",4);u32(uint32_t(samples.size()*2+36));f.write("WAVEfmt ",8);u32(16);u16(1);u16(1);u32(rate);u32(rate*2);u16(2);u16(16);f.write("data",4);u32(uint32_t(samples.size()*2));
- for(float v:samples){if(!std::isfinite(v))throw std::runtime_error("Invalid audio sample");int16_t n=int16_t(std::clamp(std::lround(v*32767),-32768L,32767L));u16(uint16_t(n));}
- f.flush();if(!f)throw std::runtime_error("Failed writing speech WAV");
+std::string CinematicFile(int slot){
+ if(slot<1||slot>130)throw std::runtime_error("Invalid cinematic slot");
+ return "MazzleChatterbox/line"+std::to_string(slot)+".wem";
+}
+void WriteWave(std::filesystem::path const& p,std::span<float const> samples,int rate,
+               std::filesystem::path const& gameData,int slot){
+ if(rate<=0||samples.empty()||samples.size()>size_t(rate)*60)throw std::runtime_error("Invalid waveform duration");
+ std::vector<int16_t> pcm;pcm.reserve(samples.size());
+ for(float v:samples){
+  if(!std::isfinite(v))throw std::runtime_error("Invalid audio sample");
+  pcm.push_back(int16_t(std::clamp(std::lround(v*32767),-32768L,32767L)));
+ }
+ // Wwise and facial inference must consume exactly the same samples.
+ auto write=[&](std::filesystem::path const& path,bool wem){
+  std::ofstream f(path,std::ios::binary|std::ios::trunc);
+  f.exceptions(std::ios::badbit|std::ios::failbit);
+  auto u16=[&](uint16_t n){f.write(reinterpret_cast<char*>(&n),2);};
+  auto u32=[&](uint32_t n){f.write(reinterpret_cast<char*>(&n),4);};
+  auto bytes=uint32_t(pcm.size()*2);
+  f.write("RIFF",4);u32(bytes+(wem?44:36));f.write("WAVEfmt ",8);u32(wem?24:16);
+  u16(wem?65534:1);u16(1);u32(rate);u32(rate*2);u16(2);u16(16);
+  if(wem){u16(6);u16(0);u32(0x4101);}
+  f.write("data",4);u32(bytes);f.write(reinterpret_cast<const char*>(pcm.data()),bytes);
+  f.close();
+ };
+ write(p,false);
+ if(!slot)return;
+ if(rate!=24000||!gameData.is_absolute()||!std::filesystem::is_directory(gameData))
+  throw std::runtime_error("Cinematic audio requires 24 kHz PCM and a game Data directory");
+ auto dest=gameData/CinematicFile(slot);
+ auto dir=dest.parent_path();
+ std::filesystem::create_directory(dir);
+ if(GetFileAttributesW(dir.c_str())&FILE_ATTRIBUTE_REPARSE_POINT)
+  throw std::runtime_error("Cinematic cache must be a local directory");
+ // Publish only a complete recording. Do not truncate an in-use Wwise file.
+ auto tmp=dest;tmp+=L"."+std::to_wstring(GetCurrentProcessId())+L".tmp";
+ auto file=CreateFileW(tmp.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+ if(file==INVALID_HANDLE_VALUE)throw std::runtime_error("Cannot create temporary cinematic recording");
+ CloseHandle(file);
+ try{
+  write(tmp,true);
+  if(!MoveFileExW(tmp.c_str(),dest.c_str(),MOVEFILE_REPLACE_EXISTING))
+   throw std::runtime_error("Cannot publish cinematic audio under Data/MazzleChatterbox");
+ }catch(...){DeleteFileW(tmp.c_str());throw;}
 }
 namespace {
 struct Frame {int number,delay;float* visemes;unsigned length;float laughter;float* categories;unsigned category_count;};
