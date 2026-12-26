@@ -43,6 +43,7 @@ All API failures return `nil, error`; successful control functions return no val
 | `text` | Required UTF-8 string, 1–2000 bytes, no embedded NUL. English Turbo model. |
 | `voice` | Optional absolute PCM WAV path, at most 16 MiB and 30 seconds. Omit to use the model bundle's reference voice. |
 | `volume` | 0–1, default 1. Per-request source volume; does not alter system volume. |
+| `cinematic_slot` | Optional integer 1–130 when `Status().cinematic_wem` is true. Requires `await_start=true` and `stream=false`. `Poll(id).cinematic_file` gives the relative `Data` path of the published Wwise PCM recording while ready, empty otherwise. Publication failure fails the request. A slot survives `Release` and is overwritten on its next successful use. Reserve different slots for pending or overlapping lines. |
 | `max_tokens` | Integer 1–1000, default 400. Reaching the limit without an end token fails the request and stops any active streaming playback. |
 | `temperature` | 0.05–2, default 0.8. |
 | `exaggeration` | Turbo requires 0, which is the default. |
