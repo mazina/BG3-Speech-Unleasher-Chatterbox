@@ -203,7 +203,7 @@ struct SpeechService::Impl {
   return true;
  }
  ComPtr<IXAudio2> fullEngine;IXAudio2MasteringVoice* fullMaster=nullptr;uint64_t playbackOwner=0;bool fullEngineRunning=false;std::atomic_bool audioWake=false;
- std::thread worker; bool stopping=false,warmupPending=false,preferredStream=false; uint64_t next=1;
+ std::thread worker; bool unloadPending=false,stopping=false,warmupPending=false,preferredStream=false; uint64_t next=1;
  const std::string capabilityReason;
  bool deviceLost=false;
  void requireAvailable() const {
@@ -252,7 +252,22 @@ struct SpeechService::Impl {
   };
   for(;;){
    std::shared_ptr<Job> job;bool stream=false;
-   {std::unique_lock lock(mutex);cv.wait(lock,[&]{return stopping||warmupPending||!queue.empty()||audioWake.load()||canPrepareVoice();});if(stopping)break;audioWake=false;refreshFull();
+   {std::unique_lock lock(mutex);cv.wait(lock,[&]{return stopping||unloadPending||warmupPending||!queue.empty()||audioWake.load()||canPrepareVoice();});if(stopping)break;audioWake=false;refreshFull();
+    // Only this worker owns the engine. Finish accepted synthesis first.
+    // Playback and held WAVs own their PCM independently of the model.
+    if(unloadPending && queue.empty()){
+     state="unloading";
+     lock.unlock();
+     tts.reset();
+     clearVoiceMemory();
+#ifdef MAZZLE_CHATTERBOX_VULKAN
+     defaultConditioning=VoiceConditioning{};defaultVoiceKey.clear();
+#endif
+     lock.lock();
+     unloadPending=false;
+     if(!deviceLost){state="idle";detail.clear();warmupPhase.clear();decoderMode.clear();modelVariant.clear();}
+     continue;
+    }
     if(warmupPending){warmupPending=false;job=std::make_shared<Job>();job->id=0;}
     else if(!queue.empty()){job=queue.front();queue.pop_front();}
     else if(canPrepareVoice()){
@@ -474,12 +489,25 @@ SpeechService::Clock SpeechService::clock(uint64_t id){
  std::lock_guard lock(impl->mutex);impl->refreshFull();auto it=impl->jobs.find(id);if(it==impl->jobs.end())throw std::runtime_error("Speech request was released");
  auto&j=*it->second;return {j.position,j.state,j.starved};
 }
+void SpeechService::unload(){
+ std::lock_guard lock(impl->mutex);
+ if(!impl->worker.joinable() || impl->deviceLost || impl->stopping)return;
+ ++impl->backgroundEpoch;
+ impl->voiceQueue.clear();impl->residentPaths.clear();
+ if(impl->backgroundJob)impl->backgroundJob->cancelled=true;
+ impl->warmupPending=false;
+ impl->unloadPending=true;
+ impl->cv.notify_all();
+}
 void SpeechService::configure(bool stream){
  std::lock_guard lock(impl->mutex);
  impl->requireAvailable();
  CheckDecoderAssets(impl->assets,stream);
+ // A re-selection can overtake a pending unload. If destruction already
+ // started, the worker will load a fresh engine on its next iteration.
+ if(impl->state!="unloading")impl->unloadPending=false;
  if(impl->preferredStream==stream){
-  if(impl->state=="idle"||impl->state=="failed"){impl->warmupPending=true;impl->cv.notify_all();}
+  if(impl->state=="idle"||impl->state=="unloading"||impl->state=="failed"){impl->warmupPending=true;impl->cv.notify_all();}
   return;
  }
  auto temporary=impl->data/"runtime.json.tmp",target=impl->data/"runtime.json";
@@ -487,7 +515,7 @@ void SpeechService::configure(bool stream){
  if(!MoveFileExW(temporary.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING))throw std::runtime_error("Cannot replace decoder preference");
  impl->preferredStream=stream;impl->warmupPending=true;impl->cv.notify_all();
 }
-Json SpeechService::status(){std::lock_guard lock(impl->mutex);impl->refreshFull();size_t outstanding=0;for(auto const&[id,j]:impl->jobs)if(!Terminal(j->state))++outstanding;return {{"api_version",4},{"capable",impl->capabilityReason.empty() && !impl->deviceLost},{"reason",impl->deviceLost ? impl->detail : impl->capabilityReason},{"full_line_lookahead",true},{"optional_stream_audio_file",true},{"cinematic_wem",!impl->gameData.empty()},{"state",impl->state},{"detail",impl->detail},{"backend",BackendName},{"variant",impl->modelVariant},{"threads",2},{"warmup_ms",impl->warmupMs},{"model_load_ms",impl->modelLoadMs},{"warmup_phase",impl->warmupPhase},{"decoder_mode",impl->decoderMode},{"preferred_stream",impl->preferredStream},{"decoder_prepare_ms",impl->decoderPrepareMs},{"outstanding",outstanding},{"voice_preparation",{
+Json SpeechService::status(){std::lock_guard lock(impl->mutex);impl->refreshFull();size_t outstanding=0;for(auto const&[id,j]:impl->jobs)if(!Terminal(j->state))++outstanding;return {{"api_version",4},{"unload_pending",impl->unloadPending},{"capable",impl->capabilityReason.empty() && !impl->deviceLost},{"reason",impl->deviceLost ? impl->detail : impl->capabilityReason},{"full_line_lookahead",true},{"optional_stream_audio_file",true},{"cinematic_wem",!impl->gameData.empty()},{"state",impl->state},{"detail",impl->detail},{"backend",BackendName},{"variant",impl->modelVariant},{"threads",2},{"warmup_ms",impl->warmupMs},{"model_load_ms",impl->modelLoadMs},{"warmup_phase",impl->warmupPhase},{"decoder_mode",impl->decoderMode},{"preferred_stream",impl->preferredStream},{"decoder_prepare_ms",impl->decoderPrepareMs},{"outstanding",outstanding},{"voice_preparation",{
 #ifdef MAZZLE_CHATTERBOX_VULKAN
  {"supported",true},
 #else

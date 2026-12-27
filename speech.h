@@ -13,6 +13,7 @@ public:
  struct Clock { double position; std::string state; bool starved; };
  Clock clock(uint64_t id);
  void configure(bool streaming);
+ void unload();
  void prepare_voices(Json const& request);
  Json status();
  Json timeline(uint64_t id);

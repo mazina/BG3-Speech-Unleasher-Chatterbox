@@ -228,6 +228,7 @@ struct VulkanTTS::Impl {
         result.n_gpu_layers = VulkanLayers;
         result.n_threads = Threads;
         result.seed = seed;
+        result.check_cancel = CheckSynthesisCancelled;
         result.mazzle_prompt_feat = &voice.features;
         result.prompt_feat_rows_override = int(voice.features.size() / 80);
         result.mazzle_prompt_tokens = &voice.promptTokens;
@@ -481,7 +482,11 @@ void VulkanTTS::warmup(const Voice& voice, bool streaming,
     } else {
         // Warm typical speech shapes. Eagerly decoding the maximum 1000
         // tokens here triggered a Windows GPU timeout before the first line.
-        for (int size : {8, 32, 64, 128}) warm_decoder(size);
+        // The decoder adds the prompt and three lookahead tokens before
+        // doubling the frame count. Include both an aligned attention tile
+        // and a partial tile without running another synthesis pass.
+        const int aligned = 96 - int((voice.promptTokens.size() + LookaheadTokens) % 32);
+        for (int size : {8, 32, aligned, 128}) warm_decoder(size);
     }
 }
 
