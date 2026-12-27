@@ -27,7 +27,7 @@ inline std::string hex(const std::array<uint8_t,32>& hash) {
 // Format revision includes the conditioning algorithm. Model metadata is read
 // once on engine creation, avoiding a second multi-gigabyte model read at startup.
 inline std::string model_identity(const std::filesystem::path& assets) {
-    std::string key="vulkan-turbo-conditioning-v1";
+    std::string key="vulkan-turbo-conditioning-v2";
     for(auto name:{"chatterbox-t3-turbo.gguf","chatterbox-s3gen.gguf"}) {
         auto path=assets/"model"/name;
         key+=std::string(":")+name+":"+std::to_string(std::filesystem::file_size(path))+":"+

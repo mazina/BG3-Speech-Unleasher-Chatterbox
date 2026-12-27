@@ -111,3 +111,7 @@ Vulkan retains at most 64 non-default conditioning records in CPU memory. Reside
 Conditioning survives process restarts in the provider user-data directory's `conditioning-v1` folder. Disk keys include the sample bytes' SHA-256, conditioning format revision, and model filenames, sizes and modification timestamps. Normal model replacements invalidate prior entries; replacing model bytes while preserving both size and timestamp is not detected. Memory entries use sample path, size and timestamp. Disk records validate dimensions, values and checksum; missing or invalid records are recomputed. Writes are atomic and cache-write failures do not prevent speech. No lossy conversion is applied to conditioning.
 
 `Poll(id)` additionally returns `voice_prepare_ms` and `voice_cache` (`computed`, `disk`, or `memory` after voice preparation). These isolate reference preparation from `generation_ms`.
+
+## Model lifetime
+
+`Unload()` queues asynchronous model release on the synthesis worker. It clears pending background voice preparation and warmup. Accepted speech finishes synthesis and retains playback, clocks and held audio until normal release. Disk caches and streaming preferences survive. `Status().unload_pending` in the decoded JSON remains true through teardown, including the `unloading` state. Once idle, `Configure(stream)` or a new speech request can reload the model. Calling Configure during teardown requests a reload. Older API v4 builds may omit Unload and the status field.
