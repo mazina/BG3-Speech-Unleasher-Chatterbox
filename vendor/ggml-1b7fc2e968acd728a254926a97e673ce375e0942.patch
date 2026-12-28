@@ -1,0 +1,367 @@
+diff --git a/src/ggml-vulkan/CMakeLists.txt b/src/ggml-vulkan/CMakeLists.txt
+index 708b0d1..0a9033e 100644
+--- a/src/ggml-vulkan/CMakeLists.txt
++++ b/src/ggml-vulkan/CMakeLists.txt
+@@ -183,3 +183,22 @@ else()
+     target_sources(ggml-vulkan PRIVATE ggml-vulkan-shaderc.cpp ${sources})
+     target_link_libraries(ggml-vulkan PRIVATE ggml-vulkan::shaderc)
+ endif()
++
++# Static speech builds can ship the hot variants without incurring Shaderc
++# compilation on the game thread or the synthesis worker at first use.
++if(DEFINED MAZZLE_VK_SPEECH AND NOT GGML_VULKAN_SHADERC_SHARED)
++    add_executable(speech-shader-baker
++        "${MAZZLE_VK_SPEECH}/shader-baker.cpp"
++        ggml-vulkan-shaderc.cpp ${sources} ${variants} ${_ggml_vk_header})
++    target_include_directories(speech-shader-baker PRIVATE
++        "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}" "${MAZZLE_VK_SPEECH}")
++    target_link_libraries(speech-shader-baker PRIVATE ggml-vulkan::shaderc)
++    target_compile_definitions(speech-shader-baker PRIVATE MAZZLE_VK_BAKER)
++    target_compile_features(speech-shader-baker PRIVATE cxx_std_17)
++    set(compiled "${CMAKE_CURRENT_BINARY_DIR}/speech-shaders.inc")
++    add_custom_command(OUTPUT "${compiled}"
++        COMMAND $<TARGET_FILE:speech-shader-baker> "${compiled}"
++        DEPENDS speech-shader-baker VERBATIM)
++    target_sources(ggml-vulkan PRIVATE "${compiled}")
++    set_property(SOURCE ggml-vulkan-shaderc.cpp APPEND PROPERTY COMPILE_DEFINITIONS MAZZLE_VK_SPEECH)
++endif()
+diff --git a/src/ggml-vulkan/ggml-vulkan-buffers.cpp b/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+index 322b9e7..8b0877f 100644
+--- a/src/ggml-vulkan/ggml-vulkan-buffers.cpp
++++ b/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+@@ -161,12 +161,15 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
+                     buf->memory_property_flags = mem_props.memoryTypes[*mtype_it].propertyFlags;
+                     done = true;
+                     break;
+-                } catch (const vk::SystemError& e) {
++                } catch (const vk::DeviceLostError&) {
++                    device->device.destroyBuffer(buf->buffer);
++                    throw;
++                } catch (const vk::SystemError&) {
+                     // loop and retry
+                     // during last attempt throw the exception
+                     if (it + 1 == req_flags_list.end() && mtype_it + 1 == memory_type_indices.end()) {
+                         device->device.destroyBuffer(buf->buffer);
+-                        throw e;
++                        throw;
+                     }
+                 }
+             }
+@@ -212,7 +215,7 @@ vk_buffer ggml_vk_create_buffer_check(vk_device& device, size_t size, vk::Memory
+     } catch (const vk::SystemError& e) {
+         std::cerr << "ggml_vulkan: Memory allocation of size " << size << " failed." << std::endl;
+         std::cerr << "ggml_vulkan: " << e.what() << std::endl;
+-        throw e;
++        throw;
+     }
+ }
+ 
+@@ -249,7 +252,7 @@ vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {
+     } catch (const vk::SystemError& e) {
+         std::cerr << "ggml_vulkan: Device memory allocation of size " << size << " failed." << std::endl;
+         std::cerr << "ggml_vulkan: " << e.what() << std::endl;
+-        throw e;
++        throw;
+     }
+ 
+     return buf;
+diff --git a/src/ggml-vulkan/ggml-vulkan-common.h b/src/ggml-vulkan/ggml-vulkan-common.h
+index 80e8aed..b442ea6 100644
+--- a/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -215,7 +215,7 @@ void ggml_vk_leaky_relu(ggml_backend_vk_context * ctx, vk_context& subctx, const
+ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subctx);
+ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, int node_idx, ggml_tensor *node_begin, int node_idx_begin, bool last_node, bool almost_ready, bool submit);
+ void ggml_vk_compute_forward(ggml_backend_vk_context* ctx, ggml_cgraph * cgraph, ggml_tensor* tensor, int tensor_idx, bool almost_ready);
+-void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx);
++void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx, bool recycle = true);
+ void ggml_vk_cleanup(ggml_backend_vk_context * ctx);
+ void ggml_vk_synchronize(ggml_backend_vk_context * ctx);
+ bool ggml_vk_is_empty(ggml_tensor * node);
+diff --git a/src/ggml-vulkan/ggml-vulkan-shaderc.cpp b/src/ggml-vulkan/ggml-vulkan-shaderc.cpp
+index b3be665..983884e 100644
+--- a/src/ggml-vulkan/ggml-vulkan-shaderc.cpp
++++ b/src/ggml-vulkan/ggml-vulkan-shaderc.cpp
+@@ -1,5 +1,8 @@
+ // This file doesn't use ggml-base, so that it can be built into its own shared library. Errors are returned to the caller.
+ #include "ggml-vulkan-shaderc.h"
++#if defined(MAZZLE_VK_SPEECH) && !defined(MAZZLE_VK_BAKER)
++#include "ggml-vulkan-shaders.hpp"
++#endif
+ 
+ #include <shaderc/shaderc.hpp>
+ #if !defined(NDEBUG) || defined(GGML_VULKAN_VALIDATE)
+@@ -108,6 +111,10 @@ std::vector<uint32_t> compile_variant(size_t size, const char * data, std::strin
+ } // namespace
+ 
+ const uint32_t * ggml_vk_compile_shader(size_t size, const char * data, size_t * word_count, const char ** error) {
++#if defined(MAZZLE_VK_SPEECH) && !defined(MAZZLE_VK_BAKER)
++    // Recipes compared byte for byte. Unknown variants take the normal path.
++#include "speech-shaders.inc"
++#endif
+     // Specializations and devices can share the original module. Device-specific SPIR-V edits use a copy.
+     struct entry {
+         std::once_flag once;
+diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
+index 85e89a4..27e0c8e 100644
+--- a/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1,6 +1,9 @@
+ #include "ggml-vulkan-common.h"
+ 
+ #include <numeric>
++#include <future>
++#include <atomic>
++#include <thread>
+ 
+ #define GGML_COMMON_DECL_CPP
+ #define GGML_COMMON_IMPL_CPP
+@@ -6559,17 +6562,16 @@ void ggml_vk_instance_init() {
+     if (devices_env != nullptr) {
+         size_t num_available_devices = devices.size();
+ 
+-        std::string devices(devices_env);
+-        std::replace(devices.begin(), devices.end(), ',', ' ');
+-
+-        std::stringstream ss(devices);
++        std::string visible_devices(devices_env);
++        std::replace(visible_devices.begin(), visible_devices.end(), ',', ' ');
++        std::stringstream ss(visible_devices);
+         size_t tmp;
+         while (ss >> tmp) {
+             if(tmp >= num_available_devices) {
+                 std::cerr << "ggml_vulkan: Invalid device index " << tmp << " in GGML_VK_VISIBLE_DEVICES." << std::endl;
+                 throw std::runtime_error("Invalid Vulkan device index");
+             }
+-            vk_instance.device_indices.push_back(tmp);
++            if (ggml_vk_device_is_supported(devices[tmp])) vk_instance.device_indices.push_back(tmp);
+         }
+     } else {
+         // If no vulkan devices are found, return early
+@@ -6677,17 +6679,6 @@ void ggml_vk_instance_init() {
+             }
+         }
+ 
+-        // If no GPUs found, fall back to the first non-CPU device.
+-        // If only CPU devices are available, return without devices.
+-        if (vk_instance.device_indices.empty()) {
+-            for (size_t i = 0; i < devices.size(); i++) {
+-                if (devices[i].getProperties().deviceType != vk::PhysicalDeviceType::eCpu) {
+-                    vk_instance.device_indices.push_back(i);
+-                    break;
+-                }
+-            }
+-        }
+-
+         if (vk_instance.device_indices.empty()) {
+             GGML_LOG_INFO("ggml_vulkan: No devices found.\n");
+             return;
+@@ -15673,7 +15664,7 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
+     }
+ }
+ 
+-void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
++void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx, bool recycle) {
+     VK_LOG_DEBUG("ggml_vk_graph_cleanup()");
+     ctx->prealloc_y_last_pipeline_used = {};
+     ctx->prealloc_y_last_tensor_used = nullptr;
+@@ -15683,9 +15674,11 @@ void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
+     ctx->unsynced_nodes_read.clear();
+     ctx->prealloc_x_need_sync = ctx->prealloc_y_need_sync = ctx->prealloc_split_k_need_sync = false;
+ 
+-    ggml_vk_command_pool_cleanup(ctx->device, ctx->compute_cmd_pool);
+-    if (ctx->device->async_use_transfer_queue) {
+-        ggml_vk_command_pool_cleanup(ctx->device, ctx->transfer_cmd_pool);
++    if (recycle) {
++        ggml_vk_command_pool_cleanup(ctx->device, ctx->compute_cmd_pool);
++        if (ctx->device->async_use_transfer_queue) {
++            ggml_vk_command_pool_cleanup(ctx->device, ctx->transfer_cmd_pool);
++        }
+     }
+ 
+     for (size_t i = 0; i < ctx->gc.tl_semaphores.size(); i++) {
+@@ -15696,8 +15689,10 @@ void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
+ 
+     ctx->event_idx = 0;
+ 
+-    for (auto& event : ctx->gc.events) {
+-        ctx->device->device.resetEvent(event);
++    if (recycle) {
++        for (auto& event : ctx->gc.events) {
++            ctx->device->device.resetEvent(event);
++        }
+     }
+ 
+     ctx->tensor_ctxs.clear();
+@@ -15714,10 +15709,12 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
+     }
+     // discard any unsubmitted command buffers
+     ctx->compute_ctx.reset();
+-    // wait for any pending command buffers to finish
+-    ggml_vk_synchronize(ctx);
+-
+-    ggml_vk_graph_cleanup(ctx);
++    try {
++        ggml_vk_synchronize(ctx);
++    } catch (const vk::DeviceLostError&) {
++        // A lost device cannot complete its fences. Still release all objects.
++    }
++    ggml_vk_graph_cleanup(ctx, false);
+ 
+     ggml_vk_destroy_buffer(ctx->prealloc_x);
+     ggml_vk_destroy_buffer(ctx->prealloc_y);
+@@ -15951,6 +15948,24 @@ const char * ggml_backend_vk_buffer_type_name(ggml_backend_buffer_type_t buft) {
+     return ctx->name.c_str();
+ }
+ 
++// A failed GGML allocation normally returns nullptr. Preserve its Vulkan
++// result on the calling thread, without changing GGML's retry behavior.
++struct MazzleBufferFailure {
++    int code;
++    size_t size;
++    char message[384];
++};
++static thread_local MazzleBufferFailure mazzleBufferFailure{};
++extern "C" int MazzleVkTakeFailure(size_t* size, char* message) noexcept {
++    const int code = mazzleBufferFailure.code;
++    if (code && size && message) {
++        *size = mazzleBufferFailure.size;
++        memcpy(message, mazzleBufferFailure.message, sizeof(mazzleBufferFailure.message));
++    }
++    mazzleBufferFailure.code = 0;
++    return code;
++}
++
+ ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+     VK_LOG_MEMORY("ggml_backend_vk_buffer_type_alloc_buffer(" << size << ")");
+     ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
+@@ -15958,7 +15973,12 @@ ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buff
+     vk_buffer dev_buffer = nullptr;
+     try {
+         dev_buffer = ggml_vk_create_buffer_device(ctx->device, size);
++    } catch (const vk::DeviceLostError&) {
++        throw;
+     } catch (const vk::SystemError& e) {
++        mazzleBufferFailure.code = e.code().value();
++        mazzleBufferFailure.size = size;
++        snprintf(mazzleBufferFailure.message, sizeof(mazzleBufferFailure.message), "%s", e.what());
+         return nullptr;
+     }
+ 
+@@ -18199,11 +18219,69 @@ static void ggml_vk_start_keepalive(ggml_backend_vk_context * ctx) {
+     });
+ }
+ 
++// Only the native speech build uses this backend. Different utterance lengths
++// select different CM2 tiles, so driver compilation can otherwise stall the
++// first long line even when the corresponding SPIR-V is already baked.
++static void ggml_vk_prepare_speech_matrices(vk_device device) {
++#if defined(VK_NV_cooperative_matrix2)
++    if (!device->coopmat2 || !device->fp16 ||
++        (device->coopmat_support && !device->coopmat_acc_f16_support)) {
++        return;
++    }
++    std::vector<vk_pipeline> work;
++    {
++        std::lock_guard<std::mutex> guard(device->compile_mutex);
++        auto add = [&](const vk_pipeline & p) {
++            if (p && p->initialized && !p->compiled) work.push_back(p);
++        };
++        for (bool stream : {false, true}) {
++            if (stream && (device->disable_stream_k || device->shader_core_count == 0)) continue;
++            const auto it = device->pipeline_matmul.find({GGML_TYPE_F16, GGML_TYPE_F16, false, true, stream});
++            if (it == device->pipeline_matmul.end()) continue;
++            // Start the most expensive (large tile) jobs first.
++            for (auto i = it->second.rbegin(); i != it->second.rend(); ++i) {
++                if (i->narrow_n_max != 0) continue;
++                if (!stream) add(i->unaligned);
++                add(i->aligned);
++            }
++            if (stream) add(device->pipeline_matmul_stream_k_fixup);
++        }
++    }
++    if (work.empty()) return;
++
++    // Reuse GGML's compile claims. No queue submissions or persistent worker
++    // threads. Every worker joins before this Vulkan context becomes usable.
++    std::atomic<size_t> next{0};
++    const auto compile = [&]() {
++        for (;;) {
++            const size_t i = next.fetch_add(1, std::memory_order_relaxed);
++            if (i >= work.size()) return;
++            ggml_vk_load_shaders(device, work[i]);
++        }
++    };
++    const size_t workers = std::min<size_t>(work.size(), std::min(4u, std::thread::hardware_concurrency() / 2));
++    std::vector<std::future<void>> jobs;
++    for (size_t i = 1; i < workers; ++i) {
++        try {
++            jobs.push_back(std::async(std::launch::async, compile));
++        } catch (const std::system_error &) {
++            break; // The caller can finish on a resource-constrained machine.
++        }
++    }
++    compile();
++    for (auto & job : jobs) job.get();
++#else
++    (void) device;
++#endif
++}
++
++
+ ggml_backend_t ggml_backend_vk_init(size_t dev_num) {
+     VK_LOG_DEBUG("ggml_backend_vk_init(" << dev_num << ")");
+ 
+     ggml_backend_vk_context * ctx = new ggml_backend_vk_context;
+     ggml_vk_init(ctx, dev_num);
++    ggml_vk_prepare_speech_matrices(ctx->device);
+     ggml_vk_start_keepalive(ctx);
+ 
+     ggml_backend_t vk_backend = new ggml_backend {
+@@ -18228,6 +18306,29 @@ int ggml_backend_vk_get_device_count() {
+     return ggml_vk_get_device_count();
+ }
+ 
++// Read the exact device table used by ggml_backend_vk_init, after GGML's
++// filtering, duplicate removal and GGML_VK_VISIBLE_DEVICES remapping.
++extern "C" int MazzleVkDeviceInfo(int index, uint8_t* luid, char* name) noexcept {
++    try {
++        const int count = ggml_backend_vk_get_device_count();
++        if (index < 0) return count;
++        if (index >= count || !luid || !name) return -1;
++        const auto devices = vk_instance.instance.enumeratePhysicalDevices();
++        const auto physical = vk_instance.device_indices.at(index);
++        vk::PhysicalDeviceIDProperties id{};
++        vk::PhysicalDeviceProperties2 props{};
++        props.pNext = &id;
++        devices.at(physical).getProperties2(&props);
++        memcpy(name, props.properties.deviceName.data(), VK_MAX_PHYSICAL_DEVICE_NAME_SIZE);
++        name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE-1] = 0;
++        if (!id.deviceLUIDValid) return 0;
++        memcpy(luid, id.deviceLUID.data(), VK_LUID_SIZE);
++        return 1;
++    } catch (...) {
++        return -1;
++    }
++}
++
+ void ggml_backend_vk_get_device_description(int device, char * description, size_t description_size) {
+     GGML_ASSERT(device < (int) vk_instance.device_indices.size());
+     int dev_idx = vk_instance.device_indices[device];
+@@ -19446,7 +19547,15 @@ bool ggml_vk_device_is_supported(const vk::PhysicalDevice & vkdev) {
+ 
+     vkGetPhysicalDeviceFeatures2(vkdev, &device_features2);
+ 
+-    return vk11_features.storageBuffer16BitAccess;
++    const auto properties = vkdev.getProperties();
++    const auto families = vkdev.getQueueFamilyProperties();
++    const bool compute = std::any_of(families.begin(), families.end(), [](const auto& family) {
++        return family.queueCount != 0 && (family.queueFlags & vk::QueueFlagBits::eCompute);
++    });
++    return properties.apiVersion >= VK_API_VERSION_1_2 && compute &&
++        (properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu ||
++         properties.deviceType == vk::PhysicalDeviceType::eIntegratedGpu) &&
++        vk11_features.storageBuffer16BitAccess;
+ }
+ 
+ bool ggml_vk_khr_cooperative_matrix_support(const vk::PhysicalDeviceProperties& props, const vk::PhysicalDeviceDriverProperties& driver_props, vk_device_architecture arch) {

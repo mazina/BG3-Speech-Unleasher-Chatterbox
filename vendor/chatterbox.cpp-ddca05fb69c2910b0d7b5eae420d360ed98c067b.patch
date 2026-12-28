@@ -1,0 +1,1578 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e39d04b..d010a94 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -34,7 +34,6 @@ find_package(OpenMP)
+ 
+ set(TTS_CPP_LIB_SOURCES
+     src/main.cpp
+-    src/chatterbox_cli.cpp
+     src/gpt2_bpe.cpp
+     src/chatterbox_tts.cpp
+     src/chatterbox_engine.cpp
+@@ -253,3 +252,9 @@ if (TTS_CPP_INSTALL AND TTS_CPP_BUILD_LIBRARY)
+         )
+     endif()
+ endif()
++
++if (MSVC)
++    target_compile_definitions(tts-cpp PRIVATE _USE_MATH_DEFINES NOMINMAX)
++endif()
++add_executable(baseline-smoke ../baseline-smoke.cpp)
++target_link_libraries(baseline-smoke PRIVATE tts-cpp)
+diff --git a/include/tts-cpp/chatterbox/s3gen_pipeline.h b/include/tts-cpp/chatterbox/s3gen_pipeline.h
+index 1d60622..336b9e2 100644
+--- a/include/tts-cpp/chatterbox/s3gen_pipeline.h
++++ b/include/tts-cpp/chatterbox/s3gen_pipeline.h
+@@ -56,7 +56,15 @@ struct s3gen_synthesize_opts {
+     // S3TokenizerV2 in main.cpp (Phase 2e).
+     std::vector<int32_t> prompt_token_override;
+ 
+-    int  seed      = 42;
++    // Borrow model-specific conditioning for the duration of this call.
++    void (*check_cancel)() = nullptr;
++    const std::vector<float>* mazzle_prompt_feat = nullptr;
++    const std::vector<float>* mazzle_embedding = nullptr;
++    const std::vector<int32_t>* mazzle_prompt_tokens = nullptr;
++    // Channel-major, with eight frames per channel when populated.
++    std::vector<float>* mazzle_mel_cache = nullptr;
++
++    uint32_t seed  = 42;
+     int  n_threads = 0;          // 0 = hardware_concurrency
+     int  sr        = 24000;
+     bool debug     = false;      // validation mode; requires ref_dir
+@@ -175,6 +183,8 @@ int s3gen_synthesize_to_wav(
+ // streamed chunk is available as soon as T3 emits its first N tokens.
+ // Returns 0 on success.
+ int s3gen_preload(const std::string & s3gen_gguf_path, int n_gpu_layers);
++// The native speech worker needs the original backend exception for device-loss handling.
++void s3gen_preload_or_throw(const std::string & path, int n_gpu_layers);
+ 
+ // Release the internal S3Gen cache (weights + backend + allocator).  Long-
+ // running processes that cycle through models, as well as wrappers that
+@@ -184,4 +194,6 @@ int s3gen_preload(const std::string & s3gen_gguf_path, int n_gpu_layers);
+ // via static destructors, after which the ggml-metal global device may
+ // have already been finalised — tripping its resource-leak assertion.
+ // Idempotent; safe to call when the cache is empty.
++// Worker-only, between completed decoder calls. Keeps weights and shader caches.
++void s3gen_trim_workspace();
+ void s3gen_unload();
+diff --git a/scripts/convert-s3gen-to-gguf.py b/scripts/convert-s3gen-to-gguf.py
+index 3b0be79..9f1a35f 100644
+--- a/scripts/convert-s3gen-to-gguf.py
++++ b/scripts/convert-s3gen-to-gguf.py
+@@ -113,8 +113,8 @@ def parse_args() -> argparse.Namespace:
+             "benefit even at q8_0/q5_0/q4_0. q8_0/q5_0/q4_0 follow the same "
+             "deny-list as scripts/requantize-gguf.py (no quant on "
+             "flow/input_embedding, campplus, s3tokv2, builtins, mel "
+-            "filterbanks, norms/biases). Default f16 stores all float "
+-            "weights as F32 in GGUF (the pre-multilingual baseline)."
++            "filterbanks, norms/biases). Default f16 stores decoder linear "
++            "weights as F16; other tensors remain F32."
+         ),
+     )
+     args = ap.parse_args()
+@@ -179,11 +179,17 @@ def add_tensor_maybe_q(
+     *,
+     stats: Optional[dict[str, int]] = None,
+ ) -> None:
+-    """Write a tensor; quantize large 2-D float weights when quant != f16."""
++    """Write a tensor with selected decoder linear weights in F16 or block quantization."""
+     if arr.dtype.kind in "iu" or np.issubdtype(arr.dtype, np.integer):
+         writer.add_tensor(name, arr)
+         return
+     if quant in ("f16", "f32"):
++        # Keep reference encoders, embeddings, convolution kernels and scalar
++        # parameters unchanged. Large decoder linear matrices accept F16.
++        if (quant == "f16" and arr.ndim == 2
++                and name.startswith(("flow/", "cfm/"))
++                and name != "flow/input_embedding"):
++            arr = np.ascontiguousarray(arr.astype(np.float16))
+         writer.add_tensor(name, arr)
+         return
+ 
+diff --git a/src/campplus.cpp b/src/campplus.cpp
+index d52ca6d..491c0dc 100644
+--- a/src/campplus.cpp
++++ b/src/campplus.cpp
+@@ -1,4 +1,5 @@
+ #include "campplus.h"
++static thread_local void (*voice_checkpoint)() = nullptr;
+ #include "ggml.h"
+ #include "ggml-alloc.h"
+ #include "ggml-backend.h"
+@@ -148,9 +149,15 @@ bool campplus_load(const std::string & path, campplus_weights & w)
+     gguf_init_params gp = { /*.no_alloc=*/ false, /*.ctx=*/ &tmp };
+     gguf_context * g = gguf_init_from_file(path.c_str(), gp);
+     if (!g) { fprintf(stderr, "campplus_load: cannot open %s\n", path.c_str()); return false; }
+-    if (gguf_find_key(g, "campplus.embedding_size") < 0) {
+-        gguf_free(g); if (tmp) ggml_free(tmp); return false;
+-    }
++    const bool loaded = campplus_load(g, tmp, w);
++    gguf_free(g);
++    ggml_free(tmp);
++    return loaded;
++}
++
++bool campplus_load(gguf_context* g, ggml_context* tmp, campplus_weights& w)
++{
++    if (gguf_find_key(g, "campplus.embedding_size") < 0) return false;
+     auto u32 = [&](const char * k, uint32_t fb) {
+         int64_t id = gguf_find_key(g, k);
+         return id < 0 ? fb : gguf_get_val_u32(g, id);
+@@ -222,7 +229,6 @@ bool campplus_load(const std::string & path, campplus_weights & w)
+                       1, /*C_in=*/final_ch * 2, /*C_out=*/w.embedding_size, 1, 0, 1, w.dense_linear);
+     ok &= load_bn(tmp, "campplus/xvector/dense/nonlinear/batchnorm", w.dense_bn);
+ 
+-    gguf_free(g); if (tmp) ggml_free(tmp);
+     return ok;
+ }
+ 
+@@ -270,6 +276,7 @@ static void conv1d(const float * x, int C_in, int T_in,
+ {
+     #pragma omp parallel for
+     for (int co = 0; co < C_out; ++co) {
++        if (voice_checkpoint) voice_checkpoint();
+         const float bias_v = bias ? bias[co] : 0.0f;
+         const float * w_co = w + (size_t)co * C_in * k;
+         float * y_row = y + (size_t)co * T_out;
+@@ -299,6 +306,7 @@ static void conv2d(const float * x, int C_in, int H, int W,
+ {
+     #pragma omp parallel for
+     for (int co = 0; co < C_out; ++co) {
++        if (voice_checkpoint) voice_checkpoint();
+         const float bias_v = bias ? bias[co] : 0.0f;
+         const float * w_co = w + (size_t)co * C_in * kH * kW;
+         for (int ho = 0; ho < H_out; ++ho) {
+@@ -692,8 +700,10 @@ static bool campplus_embed_cpu(const std::vector<float> & fbank_t_by_c, int T,
+ bool campplus_embed(const std::vector<float> & fbank_t_by_c, int T,
+                     const campplus_weights & w,
+                     ggml_backend_t backend,
+-                    std::vector<float> & out)
++                    std::vector<float> & out, void (*checkpoint)())
+ {
++    struct Restore { void (*old)(); ~Restore(){voice_checkpoint=old;} } restore{voice_checkpoint};
++    voice_checkpoint=checkpoint;
+     if (backend) return campplus_embed_ggml(fbank_t_by_c, T, w, backend, out);
+     return campplus_embed_cpu(fbank_t_by_c, T, w, out);
+ }
+diff --git a/src/campplus.h b/src/campplus.h
+index 640d771..119a056 100644
+--- a/src/campplus.h
++++ b/src/campplus.h
+@@ -145,4 +145,8 @@ bool campplus_embed(const std::vector<float> & fbank_t_by_c,
+                     int T,
+                     const campplus_weights & w,
+                     ggml_backend_t backend,
+-                    std::vector<float> & out);
++                    std::vector<float> & out, void (*checkpoint)() = nullptr);
++
++struct gguf_context;
++struct ggml_context;
++bool campplus_load(gguf_context* model, ggml_context* tensors, campplus_weights& weights);
+diff --git a/src/chatterbox_tts.cpp b/src/chatterbox_tts.cpp
+index 746de95..21321f0 100644
+--- a/src/chatterbox_tts.cpp
++++ b/src/chatterbox_tts.cpp
+@@ -21,6 +21,9 @@
+ //   chatterbox_tts --s3gen-gguf MODEL.gguf --ref-dir DIR \
+ //                  --tokens-file TOKENS.txt --out OUT.wav
+ 
++#ifdef MAZZLE_CHATTERBOX_VULKAN
++extern "C" int MazzleChatterboxVkIndex();
++#endif
+ #include "ggml.h"
+ #include "ggml-alloc.h"
+ #include "ggml-backend.h"
+@@ -69,7 +72,15 @@ static double now_ms() {
+ 
+ static void compute(ggml_backend_t backend, ggml_cgraph * gf) {
+     if (ggml_backend_is_cpu(backend)) ggml_backend_cpu_set_n_threads(backend, g_n_threads);
+-    ggml_backend_graph_compute(backend, gf);
++#ifdef MAZZLE_CHATTERBOX_VULKAN
++    for (int index = 0; index < ggml_graph_n_nodes(gf); ++index) {
++        const auto* node = ggml_graph_node(gf, index);
++        if (!ggml_backend_supports_op(backend, node))
++            throw std::runtime_error(std::string("Vulkan does not support decoder operation ") + ggml_op_desc(node));
++    }
++#endif
++    if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS)
++        throw std::runtime_error("Decoder graph execution failed");
+ }
+ struct scoped_timer {
+     const char * label;
+@@ -83,7 +94,93 @@ struct scoped_timer {
+ // GGUF loader + helpers
+ // ============================================================================
+ 
++struct time_mlp_cache;
++struct cfm_estimator_cache;
++
++// Only the repeated middle hop gets dedicated graphs. First/last chunks
++// and whole lines share the existing scratch arena, irrespective of length.
++struct hop_graph {
++    ggml_context* context = nullptr;
++    ggml_cgraph* graph = nullptr;
++    ggml_gallocr_t allocator = nullptr;
++    ggml_tensor *mel = nullptr, *source = nullptr, *output = nullptr;
++    std::vector<float> window_sum;
++    ggml_tensor* sum_input = nullptr;
++    ~hop_graph() {
++        if (allocator) ggml_gallocr_free(allocator);
++        if (context) ggml_free(context);
++    }
++    bool matches(int frames, size_t samples=0) const {
++        return ggml_gallocr_can_reuse(allocator) && mel->ne[0] == frames &&
++            size_t(source ? ggml_nelements(source) : 0) == samples;
++    }
++    void prepare(ggml_gallocr_t workspace, ggml_context* ctx, ggml_cgraph* gf,
++                 ggml_tensor* input, ggml_tensor* result) {
++        context = ctx;
++        graph = gf;
++        mel = input;
++        output = result;
++        allocator = ggml_gallocr_new_child(workspace);
++        if (!allocator || !ggml_gallocr_alloc_graph(allocator, graph))
++            throw std::runtime_error("Cannot allocate decoder hop workspace");
++    }
++    std::vector<float> run(ggml_backend_t backend, const std::vector<float>& features,
++                           const float* waveform=nullptr) {
++        ggml_backend_tensor_set(mel, features.data(), 0, ggml_nbytes(mel));
++        if (source) ggml_backend_tensor_set(source, waveform, 0, ggml_nbytes(source));
++        // Graph inputs can be recycled after use. Refresh every dynamic input.
++        if (sum_input) ggml_backend_tensor_set(sum_input, window_sum.data(), 0, ggml_nbytes(sum_input));
++        compute(backend, graph);
++        std::vector<float> result(ggml_nelements(output));
++        ggml_backend_tensor_get(output, result.data(), 0, ggml_nbytes(output));
++        return result;
++    }
++};
++
++struct hift_constants {
++    ggml_context* context = nullptr;
++    ggml_backend_buffer_t storage = nullptr;
++    std::map<std::string, ggml_tensor*> inverse;
++    ggml_tensor *stft = nullptr, *istft = nullptr;
++    ~hift_constants() {
++        if (storage) ggml_backend_buffer_free(storage);
++        if (context) ggml_free(context);
++    }
++};
++
+ struct model_ctx {
++    model_ctx() = default;
++    model_ctx(const model_ctx&) = delete;
++    model_ctx& operator=(const model_ctx&) = delete;
++    ~model_ctx();
++    mutable std::unique_ptr<time_mlp_cache> time_cache;
++    mutable std::unique_ptr<cfm_estimator_cache> cfm_cache;
++    mutable ggml_gallocr_t scratch = nullptr;
++    mutable std::vector<uint8_t> metadata;
++    mutable std::vector<float> reference_embedding, projected_speaker;
++    mutable std::unique_ptr<hift_constants> hift_weights;
++    mutable std::unique_ptr<hop_graph> hop_f0, hop_hift;
++    // Positions are symmetric around row (extent-1). All shorter inputs are
++    // centered slices of one table, including both encoder resolutions.
++    mutable std::vector<float> positions;
++    mutable int extent = 0;
++    mutable std::map<std::pair<float, float>, std::vector<float>> time_embeddings;
++    mutable std::vector<float> sinegen_weights;
++    mutable float sinegen_bias = 0.0f;
++
++    // The encoder, CFM, F0 and HiFT execute serially. Keep their allocation
++    // plans separate while sharing one high-water mark for transient buffers.
++    // A buffer growth invalidates any cached graph which used the old storage.
++    ggml_gallocr_t workspace() const {
++        if (!scratch) scratch = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
++        if (!scratch) throw std::runtime_error("Cannot create Vulkan decoder workspace");
++        return scratch;
++    }
++
++    void allocate_scratch(ggml_cgraph* graph) const {
++        if (!ggml_gallocr_alloc_graph(workspace(), graph))
++            throw std::runtime_error("Cannot allocate Vulkan decoder scratch buffers");
++    }
+     ggml_backend_t backend = nullptr;
+     ggml_context * ctx_w = nullptr;
+     ggml_backend_buffer_t buffer_w = nullptr;
+@@ -114,12 +211,19 @@ static ggml_backend_t s3gen_init_backend(int n_gpu_layers, bool verbose) {
+ #endif
+ #ifdef GGML_USE_VULKAN
+     if (n_gpu_layers > 0) {
+-        auto * b = ggml_backend_vk_init(0);
++        if (ggml_backend_vk_get_device_count() == 0)
++            throw std::runtime_error("No compatible Vulkan GPU is available");
++#ifdef MAZZLE_CHATTERBOX_VULKAN
++        const int gpu = MazzleChatterboxVkIndex();
++#else
++        const int gpu = 0;
++#endif
++        auto * b = ggml_backend_vk_init(gpu);
+         if (b) {
+             if (verbose) {
+                 char desc[256] = {0};
+-                ggml_backend_vk_get_device_description(0, desc, sizeof(desc));
+-                fprintf(stderr, "s3gen: using Vulkan backend (device 0: %s)\n", desc);
++                ggml_backend_vk_get_device_description(gpu, desc, sizeof(desc));
++                fprintf(stderr, "s3gen: using Vulkan backend (device %d: %s)\n", gpu, desc);
+             }
+             return b;
+         }
+@@ -144,6 +248,9 @@ static ggml_backend_t s3gen_init_backend(int n_gpu_layers, bool verbose) {
+             }
+         }
+     }
++#endif
++#ifdef MAZZLE_CHATTERBOX_VULKAN
++    if (n_gpu_layers > 0) throw std::runtime_error("Vulkan decoder backend initialization failed");
+ #endif
+     auto * b = ggml_backend_cpu_init();
+     if (!b) throw std::runtime_error("ggml_backend_cpu_init() failed");
+@@ -159,7 +266,7 @@ static ggml_backend_t s3gen_init_backend(int n_gpu_layers, bool verbose) {
+ // stays alive for the lifetime of the process (we never evict), which
+ // matches the streaming CLI's single-voice use case.  A proper LRU would
+ // belong in a server front-end.
+-static model_ctx load_s3gen_gguf(const std::string & path, int n_gpu_layers, bool verbose);
++static std::unique_ptr<model_ctx> load_s3gen_gguf(const std::string & path, int n_gpu_layers, bool verbose);
+ 
+ namespace {
+ struct s3gen_cache_entry { std::string path; int gpu = 0; std::unique_ptr<model_ctx> m; };
+@@ -177,13 +284,6 @@ static double                                g_s3gen_cache_last_load_ms = 0.0;
+ static void s3gen_model_cache_release() {
+     std::lock_guard<std::mutex> lk(g_s3gen_cache_mu);
+     if (!g_s3gen_cache_entry) return;
+-    model_ctx * m = g_s3gen_cache_entry->m.get();
+-    if (m) {
+-        if (m->buffer_w) { ggml_backend_buffer_free(m->buffer_w); m->buffer_w = nullptr; }
+-        if (m->ctx_w)    { ggml_free(m->ctx_w);                   m->ctx_w    = nullptr; }
+-        if (m->backend)  { ggml_backend_free(m->backend);         m->backend  = nullptr; }
+-        m->tensors.clear();
+-    }
+     g_s3gen_cache_entry.reset();
+ }
+ 
+@@ -201,7 +301,7 @@ static model_ctx * s3gen_model_cache_get(const std::string & path, int n_gpu_lay
+     }
+     if (verbose) fprintf(stderr, "Loading %s\n", path.c_str());
+     double t0 = now_ms();
+-    auto m = std::make_unique<model_ctx>(load_s3gen_gguf(path, n_gpu_layers, verbose));
++    auto m = load_s3gen_gguf(path, n_gpu_layers, verbose);
+     g_s3gen_cache_last_load_ms = now_ms() - t0;
+     if (verbose) fprintf(stderr, "  %zu tensors loaded (%.1f ms)\n", m->tensors.size(), g_s3gen_cache_last_load_ms);
+     g_s3gen_cache_entry = std::make_unique<s3gen_cache_entry>(
+@@ -221,16 +321,20 @@ static model_ctx * s3gen_model_cache_get(const std::string & path, int n_gpu_lay
+ 
+ static double s3gen_model_cache_last_load_ms() { return g_s3gen_cache_last_load_ms; }
+ 
+-static model_ctx load_s3gen_gguf(const std::string & path, int n_gpu_layers, bool verbose) {
+-    model_ctx m;
++static std::unique_ptr<model_ctx> load_s3gen_gguf(const std::string & path, int n_gpu_layers, bool verbose) {
++    auto owned_model = std::make_unique<model_ctx>();
++    auto& m = *owned_model;
+     ggml_context * tmp_ctx = nullptr;
+     gguf_init_params gp = { /*.no_alloc=*/ false, /*.ctx=*/ &tmp_ctx };
+     gguf_context * g = gguf_init_from_file(path.c_str(), gp);
+-    if (!g) throw std::runtime_error("gguf_init_from_file failed: " + path);
++    std::unique_ptr<ggml_context, decltype(&ggml_free)> owns_tensors(tmp_ctx, ggml_free);
++    std::unique_ptr<gguf_context, decltype(&gguf_free)> owns_gguf(g, gguf_free);
++    if (!g || !tmp_ctx) throw std::runtime_error("gguf_init_from_file failed: " + path);
+     m.backend = s3gen_init_backend(n_gpu_layers, verbose);
+     int64_t n_tensors = gguf_get_n_tensors(g);
+     ggml_init_params p = { ggml_tensor_overhead() * (size_t)n_tensors, nullptr, true };
+     m.ctx_w = ggml_init(p);
++    if (!m.ctx_w) throw std::runtime_error("Cannot allocate decoder weights metadata");
+     for (int64_t i = 0; i < n_tensors; ++i) {
+         const char * name = gguf_get_tensor_name(g, i);
+         ggml_tensor * src = ggml_get_tensor(tmp_ctx, name);
+@@ -239,6 +343,7 @@ static model_ctx load_s3gen_gguf(const std::string & path, int n_gpu_layers, boo
+         m.tensors[name] = dst;
+     }
+     m.buffer_w = ggml_backend_alloc_ctx_tensors(m.ctx_w, m.backend);
++    if (!m.buffer_w) throw std::runtime_error("Cannot allocate decoder weights");
+     for (ggml_tensor * cur = ggml_get_first_tensor(m.ctx_w); cur; cur = ggml_get_next_tensor(m.ctx_w, cur)) {
+         ggml_tensor * src = ggml_get_tensor(tmp_ctx, ggml_get_name(cur));
+         ggml_backend_tensor_set(cur, ggml_get_data(src), 0, ggml_nbytes(src));
+@@ -272,9 +377,7 @@ static model_ctx load_s3gen_gguf(const std::string & path, int n_gpu_layers, boo
+         }
+     }
+ 
+-    gguf_free(g);
+-    ggml_free(tmp_ctx);
+-    return m;
++    return owned_model;
+ }
+ 
+ static ggml_tensor * find_tensor(const model_ctx & m, const std::string & name) {
+@@ -521,18 +624,26 @@ static void compute_pos_emb(std::vector<float> & pe, int T, int D) {
+ }
+ 
+ // Run the full S3Gen encoder: input (T, D=512) -> mu (2T, 80)
+-static std::vector<float> run_encoder(const model_ctx & m, const std::vector<float> & input_embed, int T, int D = 512) {
++static std::vector<float> run_encoder(const model_ctx & m, const std::vector<int32_t>& tokens,
++                                      std::vector<float>* debug_embedding) {
++    const int T = static_cast<int>(tokens.size());
++    const int D = 512;
+     const int H = 8, HEAD_DIM = 64;
+     const int T2 = 2 * T;
+ 
+     static size_t buf_size = 64 * 1024 * 1024;  // plenty
+-    std::vector<uint8_t> buf(buf_size);
++    auto& buf = m.metadata;
++    if (buf.size() < buf_size) buf.resize(buf_size);
+     ggml_init_params gp = { buf_size, buf.data(), true };
+-    ggml_context * ctx = ggml_init(gp);
++    auto* ctx = ggml_init(gp);
++    std::unique_ptr<ggml_context, decltype(&ggml_free)> context(ctx, ggml_free);
++    if (!ctx) throw std::runtime_error("Cannot allocate decoder graph metadata");
+     ggml_cgraph * gf = ggml_new_graph_custom(ctx, 32768, false);
+ 
+-    ggml_tensor * x_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, T);
+-    ggml_set_name(x_in, "x_in"); ggml_set_input(x_in);
++    ggml_tensor* token_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
++    ggml_set_input(token_ids);
++    ggml_tensor* x_in = ggml_get_rows(ctx, find_tensor(m, "flow/input_embedding"), token_ids);
++    if (debug_embedding) ggml_set_output(x_in);
+     ggml_tensor * pos1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, 2*T - 1);
+     ggml_set_name(pos1, "pos1"); ggml_set_input(pos1);
+     ggml_tensor * pos2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, 2*T2 - 1);
+@@ -612,22 +723,30 @@ static std::vector<float> run_encoder(const model_ctx & m, const std::vector<flo
+     ggml_set_name(mu, "mu"); ggml_set_output(mu);
+     ggml_build_forward_expand(gf, mu);
+ 
+-    ggml_gallocr_t allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(m.backend));
+-    ggml_gallocr_reserve(allocr, gf);
+-    ggml_gallocr_alloc_graph(allocr, gf);
+-    ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "x_in"), input_embed.data(), 0, input_embed.size()*sizeof(float));
++    m.allocate_scratch(gf);
++    ggml_backend_tensor_set(token_ids, tokens.data(), 0, tokens.size() * sizeof(int32_t));
+ 
+-    std::vector<float> pe1, pe2;
+-    compute_pos_emb(pe1, T, D);
+-    compute_pos_emb(pe2, T2, D);
+-    ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "pos1"), pe1.data(), 0, pe1.size()*sizeof(float));
+-    ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "pos2"), pe2.data(), 0, pe2.size()*sizeof(float));
++    if (m.extent < T2) {
++        std::vector<float> table;
++        compute_pos_emb(table, T2, D);
++        m.positions.swap(table);
++        m.extent = T2;
++    }
++    auto upload = [&](const char* name, int count) {
++        ggml_backend_tensor_set(ggml_graph_get_tensor(gf, name),
++            m.positions.data() + (m.extent - count) * D, 0,
++            size_t(2 * count - 1) * D * sizeof(float));
++    };
++    upload("pos1", T);
++    upload("pos2", T2);
+     compute(m.backend, gf);
+ 
++    if (debug_embedding) {
++        debug_embedding->resize(ggml_nelements(x_in));
++        ggml_backend_tensor_get(x_in, debug_embedding->data(), 0, ggml_nbytes(x_in));
++    }
+     std::vector<float> mu_data(ggml_nelements(mu));
+     ggml_backend_tensor_get(mu, mu_data.data(), 0, ggml_nbytes(mu));
+-    ggml_gallocr_free(allocr);
+-    ggml_free(ctx);
+     return mu_data;  // shape ggml ne=[T2, 80] = numpy (80, T2)
+ }
+ 
+@@ -899,7 +1018,10 @@ static std::vector<float> compute_time_mlp(const model_ctx & m, float t_val) {
+         t_sin[i + TDIM/2] = std::cos(arg);
+     }
+ 
+-    thread_local time_mlp_cache cache;
++    // The backend and model weights can be destroyed and recreated while
++    // the speech worker remains alive, so the cache must share their lifetime.
++    if (!m.time_cache) m.time_cache = std::make_unique<time_mlp_cache>();
++    time_mlp_cache& cache = *m.time_cache;
+     if (cache.ctx == nullptr || cache.backend != m.backend) {
+         if (cache.allocr) { ggml_gallocr_free(cache.allocr); cache.allocr = nullptr; }
+         if (cache.ctx)    { ggml_free(cache.ctx); cache.ctx = nullptr; }
+@@ -922,11 +1044,13 @@ static std::vector<float> compute_time_mlp(const model_ctx & m, float t_val) {
+         ggml_build_forward_expand(cache.gf, cache.y_out);
+ 
+         cache.allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(m.backend));
+-        ggml_gallocr_reserve(cache.allocr, cache.gf);
++        if (!cache.allocr || !ggml_gallocr_reserve(cache.allocr, cache.gf))
++            throw std::runtime_error("Cannot reserve decoder time-embedding buffers");
+         cache.backend = m.backend;
+     }
+ 
+-    ggml_gallocr_alloc_graph(cache.allocr, cache.gf);
++    if (!ggml_gallocr_alloc_graph(cache.allocr, cache.gf))
++        throw std::runtime_error("Cannot allocate cached decoder graph buffers");
+     ggml_backend_tensor_set(cache.x_in, t_sin.data(), 0, t_sin.size() * sizeof(float));
+     compute(m.backend, cache.gf);
+ 
+@@ -940,9 +1064,12 @@ static std::vector<float> compute_time_mixed(const model_ctx & m,
+                                              const std::vector<float> & t_mlp,
+                                              const std::vector<float> & r_mlp) {
+     static size_t buf_size = 4 * 1024 * 1024;
+-    std::vector<uint8_t> buf(buf_size);
++    auto& buf = m.metadata;
++    if (buf.size() < buf_size) buf.resize(buf_size);
+     ggml_init_params gp = { buf_size, buf.data(), true };
+-    ggml_context * ctx = ggml_init(gp);
++    auto* ctx = ggml_init(gp);
++    std::unique_ptr<ggml_context, decltype(&ggml_free)> context(ctx, ggml_free);
++    if (!ctx) throw std::runtime_error("Cannot allocate decoder graph metadata");
+     ggml_cgraph * gf = ggml_new_graph(ctx);
+ 
+     int TOT = (int)t_mlp.size();
+@@ -956,17 +1083,13 @@ static std::vector<float> compute_time_mixed(const model_ctx & m,
+     ggml_set_name(mixed, "out"); ggml_set_output(mixed);
+     ggml_build_forward_expand(gf, mixed);
+ 
+-    ggml_gallocr_t allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(m.backend));
+-    ggml_gallocr_reserve(allocr, gf);
+-    ggml_gallocr_alloc_graph(allocr, gf);
++    m.allocate_scratch(gf);
+     ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "t_in"), t_mlp.data(), 0, t_mlp.size()*sizeof(float));
+     ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "r_in"), r_mlp.data(), 0, r_mlp.size()*sizeof(float));
+     compute(m.backend, gf);
+ 
+     std::vector<float> out(ggml_nelements(mixed));
+     ggml_backend_tensor_get(mixed, out.data(), 0, ggml_nbytes(mixed));
+-    ggml_gallocr_free(allocr);
+-    ggml_free(ctx);
+     return out;
+ }
+ 
+@@ -983,6 +1106,7 @@ static std::vector<float> compute_time_mixed(const model_ctx & m,
+ struct cfm_estimator_cache {
+     int  T  = -1;
+     bool b2 = false;
++    bool fp16_attn = false;
+     ggml_context * ctx = nullptr;
+     ggml_cgraph * gf = nullptr;
+     ggml_gallocr_t allocr = nullptr;
+@@ -993,6 +1117,18 @@ struct cfm_estimator_cache {
+     }
+ };
+ 
++model_ctx::~model_ctx() {
++    if (scratch) ggml_gallocr_free(scratch);
++    hop_f0.reset();
++    hop_hift.reset();
++    hift_weights.reset();
++    cfm_cache.reset();
++    time_cache.reset();
++    if (buffer_w) ggml_backend_buffer_free(buffer_w);
++    if (ctx_w) ggml_free(ctx_w);
++    if (backend) ggml_backend_free(backend);
++}
++
+ // Single estimator forward: (x, mu, t_emb, spks, cond) -> dxdt
+ // All shapes are numpy (80, T) or (80,) as given, flattened row-major.
+ static std::vector<float> cfm_estimator_forward(
+@@ -1008,9 +1144,9 @@ static std::vector<float> cfm_estimator_forward(
+     const int MEL = 80, CH = 256, TIME_DIM = 1024;
+     const int N_MID = 12, N_BLOCKS = 4;
+ 
+-    const bool build_graph = (cache.T != T) || cache.b2;
++    const bool build_graph = !cache.allocr || !ggml_gallocr_can_reuse(cache.allocr) ||
++        (cache.T != T) || cache.b2 || cache.fp16_attn != f16_kv_attn;
+     if (build_graph) {
+-        if (cache.allocr) { ggml_gallocr_free(cache.allocr); cache.allocr = nullptr; }
+         if (cache.ctx) { ggml_free(cache.ctx); cache.ctx = nullptr; }
+         // 64 MB is comfortable headroom for ~1500 tensor headers + 65536-node
+         // graph metadata at no_alloc=true (the buffer holds tensor structs
+@@ -1021,7 +1157,8 @@ static std::vector<float> cfm_estimator_forward(
+         ggml_init_params gp = { cache.buf.size(), cache.buf.data(), true };
+         cache.ctx = ggml_init(gp);
+         cache.gf = ggml_new_graph_custom(cache.ctx, 65536, false);
+-        cache.T  = T;
++        cache.T  = -1;
++        cache.fp16_attn = f16_kv_attn;
+         cache.b2 = false;
+     }
+     ggml_context * ctx = cache.ctx;
+@@ -1079,8 +1216,11 @@ static std::vector<float> cfm_estimator_forward(
+     ggml_set_name(out, "out"); ggml_set_output(out);
+     ggml_build_forward_expand(gf, out);
+ 
+-    cache.allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(m.backend));
+-    ggml_gallocr_reserve(cache.allocr, gf);
++    // Model-local workspace. Reserve replans the new tensor layout, keeping
++    // the existing Vulkan buffers when they are large enough for this hop.
++    if (!cache.allocr) cache.allocr = ggml_gallocr_new_child(m.workspace());
++    if (!cache.allocr || !ggml_gallocr_reserve(cache.allocr, gf))
++        throw std::runtime_error("Cannot reserve CFM decoder graph buffers");
+     }  // end graph-build block
+ 
+     // Tried: run one dummy compute right after gallocr_reserve to pre-warm
+@@ -1096,7 +1236,9 @@ static std::vector<float> cfm_estimator_forward(
+     // dispatch elsewhere in the pipeline (e.g. during T3→S3Gen transition)
+     // so it overlaps with other host work, which is a bigger refactor.
+ 
+-    ggml_gallocr_alloc_graph(cache.allocr, gf);
++    if (!ggml_gallocr_alloc_graph(cache.allocr, gf))
++        throw std::runtime_error("Cannot allocate cached decoder graph buffers");
++    cache.T = T;
+     ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "x_in"), x.data(), 0, x.size()*sizeof(float));
+     ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "mu_in"), mu.data(), 0, mu.size()*sizeof(float));
+     ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "spks_in"), spks.data(), 0, spks.size()*sizeof(float));
+@@ -1134,9 +1276,9 @@ static void cfm_estimator_forward_b2(
+     const int N_MID = 12, N_BLOCKS = 4;
+     const int B = 2;
+ 
+-    const bool build_graph = (cache.T != T) || !cache.b2;
++    const bool build_graph = !cache.allocr || !ggml_gallocr_can_reuse(cache.allocr) ||
++        (cache.T != T) || !cache.b2 || cache.fp16_attn != f16_kv_attn;
+     if (build_graph) {
+-        if (cache.allocr) { ggml_gallocr_free(cache.allocr); cache.allocr = nullptr; }
+         if (cache.ctx) { ggml_free(cache.ctx); cache.ctx = nullptr; }
+         // 64 MB is plenty for 65536 graph nodes + ~3000 tensor headers (the
+         // batch=2 graph roughly doubles tensor count vs the batch=1 path).
+@@ -1146,7 +1288,8 @@ static void cfm_estimator_forward_b2(
+         ggml_init_params gp = { cache.buf.size(), cache.buf.data(), true };
+         cache.ctx = ggml_init(gp);
+         cache.gf = ggml_new_graph_custom(cache.ctx, 65536, false);
+-        cache.T  = T;
++        cache.T  = -1;
++        cache.fp16_attn = f16_kv_attn;
+         cache.b2 = true;
+     }
+     ggml_context * ctx = cache.ctx;
+@@ -1206,11 +1349,16 @@ static void cfm_estimator_forward_b2(
+     ggml_set_name(out, "out"); ggml_set_output(out);
+     ggml_build_forward_expand(gf, out);
+ 
+-    cache.allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(m.backend));
+-    ggml_gallocr_reserve(cache.allocr, gf);
++    // Model-local workspace. Reserve replans the new tensor layout, keeping
++    // the existing Vulkan buffers when they are large enough for this hop.
++    if (!cache.allocr) cache.allocr = ggml_gallocr_new_child(m.workspace());
++    if (!cache.allocr || !ggml_gallocr_reserve(cache.allocr, gf))
++        throw std::runtime_error("Cannot reserve CFM decoder graph buffers");
+     }
+ 
+-    ggml_gallocr_alloc_graph(cache.allocr, gf);
++    if (!ggml_gallocr_alloc_graph(cache.allocr, gf))
++        throw std::runtime_error("Cannot allocate cached decoder graph buffers");
++    cache.T = T;
+ 
+     // Stage inputs: cond slice [0, T*MEL), uncond slice [T*MEL, 2*T*MEL).
+     const size_t one_tm = (size_t) T * MEL * sizeof(float);
+@@ -1320,12 +1468,52 @@ static std::vector<float> invert_alpha_cpu(const model_ctx & m, const std::strin
+     return inv;
+ }
+ 
++// Keep inverse activation scales and transform kernels outside the graph
++// allocator. They are immutable model weights, not per-hop host inputs.
++static const hift_constants& hift_weights(const model_ctx& m) {
++    if (m.hift_weights) return *m.hift_weights;
++    auto w = std::make_unique<hift_constants>();
++    std::vector<std::string> names;
++    for (const auto& entry : m.tensors) {
++        const auto& name = entry.first;
++        if (name.rfind("hift/", 0) == 0 && name.size() > 6 &&
++            name.compare(name.size()-6, 6, "/alpha") == 0) names.push_back(name);
++    }
++    w->context = ggml_init({ggml_tensor_overhead() * (names.size()+2), nullptr, true});
++    if (!w->context) throw std::runtime_error("Cannot allocate HiFT weight metadata");
++    for (const auto& name : names) {
++        const auto* original = find_tensor(m, name);
++        if (original->type != GGML_TYPE_F32) throw std::runtime_error("Invalid HiFT activation scale");
++        w->inverse[name] = ggml_new_tensor_1d(w->context, GGML_TYPE_F32, ggml_nelements(original));
++    }
++    constexpr int fft = 16;
++    w->stft = ggml_new_tensor_3d(w->context, GGML_TYPE_F32, fft, 1, fft + 2);
++    w->istft = ggml_new_tensor_3d(w->context, GGML_TYPE_F32, fft, 1, fft + 2);
++    w->storage = ggml_backend_alloc_ctx_tensors(w->context, m.backend);
++    if (!w->storage) throw std::runtime_error("Cannot allocate HiFT weights");
++    const auto upload = [](ggml_tensor* t, const std::vector<float>& data) {
++        if (ggml_nbytes(t) != data.size() * sizeof(float))
++            throw std::runtime_error("Invalid HiFT weight size");
++        ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
++    };
++    const auto window = build_hann_window(fft, true);
++    upload(w->stft, build_stft_kernel(fft, window));
++    upload(w->istft, build_istft_kernel(fft, window));
++    for (const auto& entry : w->inverse) upload(entry.second, invert_alpha_cpu(m, entry.first));
++    m.hift_weights = std::move(w);
++    return *m.hift_weights;
++}
++
+ // F0 predictor (mel (80, T) -> f0 (T,))
+-static std::vector<float> run_f0_predictor(const model_ctx & m, const std::vector<float> & mel, int T_mel) {
++static std::vector<float> run_f0_predictor(const model_ctx & m, const std::vector<float> & mel, int T_mel, bool repeated) {
++    if (repeated && m.hop_f0 && m.hop_f0->matches(T_mel)) return m.hop_f0->run(m.backend, mel);
+     static size_t buf_size = 8 * 1024 * 1024;
+-    std::vector<uint8_t> buf(buf_size);
+-    ggml_init_params gp = { buf_size, buf.data(), true };
+-    ggml_context * ctx = ggml_init(gp);
++    auto& buf = m.metadata;
++    if (buf.size() < buf_size) buf.resize(buf_size);
++    ggml_init_params gp = { buf_size, repeated ? nullptr : buf.data(), true };
++    auto* ctx = ggml_init(gp);
++    std::unique_ptr<ggml_context, decltype(&ggml_free)> context(ctx, ggml_free);
++    if (!ctx) throw std::runtime_error("Cannot allocate decoder graph metadata");
+     ggml_cgraph * gf = ggml_new_graph_custom(ctx, 1024, false);
+     ggml_tensor * mel_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, T_mel, 80);
+     ggml_set_name(mel_in, "mel_in"); ggml_set_input(mel_in);
+@@ -1348,15 +1536,17 @@ static std::vector<float> run_f0_predictor(const model_ctx & m, const std::vecto
+     y = ggml_reshape_1d(ctx, y, T_mel);
+     ggml_set_name(y, "out"); ggml_set_output(y);
+     ggml_build_forward_expand(gf, y);
+-    ggml_gallocr_t allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(m.backend));
+-    ggml_gallocr_reserve(allocr, gf);
+-    ggml_gallocr_alloc_graph(allocr, gf);
++    if (repeated) {
++        auto next = std::make_unique<hop_graph>();
++        next->prepare(m.workspace(), context.release(), gf, mel_in, y);
++        m.hop_f0 = std::move(next);
++        return m.hop_f0->run(m.backend, mel);
++    }
++    m.allocate_scratch(gf);
+     ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "mel_in"), mel.data(), 0, mel.size()*sizeof(float));
+     compute(m.backend, gf);
+     std::vector<float> f0(T_mel);
+     ggml_backend_tensor_get(y, f0.data(), 0, ggml_nbytes(y));
+-    ggml_gallocr_free(allocr);
+-    ggml_free(ctx);
+     return f0;
+ }
+ 
+@@ -1397,44 +1587,13 @@ static std::vector<float> sinegen_source(const std::vector<float> & f0_wav, int
+     return src;
+ }
+ 
+-// STFT (time-domain source -> spec)
+-static std::vector<float> run_stft(const model_ctx & m, const std::vector<float> & src) {
+-    const int n_fft = 16, hop = 4;
+-    const int F = n_fft / 2 + 1;
+-    int T_src = (int)src.size();
+-    auto window = build_hann_window(n_fft, true);
+-    auto kernel = build_stft_kernel(n_fft, window);
+-
+-    static size_t buf_size = 4 * 1024 * 1024;
+-    std::vector<uint8_t> buf(buf_size);
+-    ggml_init_params gp = { buf_size, buf.data(), true };
+-    ggml_context * ctx = ggml_init(gp);
+-    ggml_cgraph * gf = ggml_new_graph_custom(ctx, 8192, false);
+-    ggml_tensor * s = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, T_src, 1);
+-    ggml_set_name(s, "s"); ggml_set_input(s);
+-    ggml_tensor * s_pad = reflect_pad_1d(ctx, s, n_fft/2, n_fft/2);
+-    ggml_tensor * k = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_fft, 1, 2*F);
+-    ggml_set_name(k, "k"); ggml_set_input(k);
+-    ggml_tensor * spec = conv1d_f32(ctx, k, s_pad, hop, 0, 1);
+-    ggml_set_name(spec, "out"); ggml_set_output(spec);
+-    ggml_build_forward_expand(gf, spec);
+-    ggml_gallocr_t allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(m.backend));
+-    ggml_gallocr_reserve(allocr, gf);
+-    ggml_gallocr_alloc_graph(allocr, gf);
+-    ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "s"), src.data(), 0, src.size()*sizeof(float));
+-    ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "k"), kernel.data(), 0, kernel.size()*sizeof(float));
+-    compute(m.backend, gf);
+-    std::vector<float> out(ggml_nelements(spec));
+-    ggml_backend_tensor_get(spec, out.data(), 0, ggml_nbytes(spec));
+-    ggml_gallocr_free(allocr);
+-    ggml_free(ctx);
+-    return out;
+-}
+-
+-// Full HiFT decode: mel + s_stft -> wav (inlined from mel2wav.cpp)
+-static std::vector<float> run_hift_decode(const model_ctx & m,
+-                                          const std::vector<float> & mel, int T_mel,
+-                                          const std::vector<float> & s_stft, int T_stft) {
++// Run HiFT from mel and time-domain excitation in one device graph.
++static std::vector<float> run_hift_decode(const model_ctx& m,
++                                          const std::vector<float>& mel, int T_mel,
++                                          const std::vector<float>& source, bool repeated) {
++    if (repeated && m.hop_hift && m.hop_hift->matches(T_mel, source.size()))
++        return m.hop_hift->run(m.backend, mel, source.data());
++    const auto& weights = hift_weights(m);
+     const int MEL = 80, NFFT2 = 18, BASE_CH = 512, n_fft = 16, hop = 4;
+     const int F = n_fft / 2 + 1;
+     std::vector<int> ups_rates  = {8, 5, 3};
+@@ -1445,30 +1604,27 @@ static std::vector<float> run_hift_decode(const model_ctx & m,
+     std::vector<int> src_rb_ksizes = {7, 7, 11};
+     std::vector<std::vector<int>> src_rb_dils = {{1,3,5},{1,3,5},{1,3,5}};
+ 
+-    // Thread-local arena: previously this was a fresh `std::vector<uint8_t>
+-    // buf(64 MB)` per HiFT call, which forced a 64 MB memset on every
+-    // generate (~5–10 ms on M3 Ultra). The buffer is reused across calls;
+-    // each ggml_init resets the arena pointer, so we never accumulate stale
+-    // tensor metadata between invocations.
+-    static const size_t buf_size = 64 * 1024 * 1024;
+-    thread_local std::vector<uint8_t> buf(buf_size);
+-    ggml_init_params gp = { buf_size, buf.data(), true };
+-    ggml_context * ctx = ggml_init(gp);
+-    ggml_cgraph * gf = ggml_new_graph_custom(ctx, 131072, false);
++    // Only one fixed-size hop uses independent graph storage.
++    const size_t buf_size = (repeated ? 16 : 64) * 1024 * 1024;
++    auto& buf = m.metadata;
++    if (buf.size() < buf_size) buf.resize(buf_size);
++    ggml_init_params gp = { buf_size, repeated ? nullptr : buf.data(), true };
++    auto* ctx = ggml_init(gp);
++    std::unique_ptr<ggml_context, decltype(&ggml_free)> context(ctx, ggml_free);
++    if (!ctx) throw std::runtime_error("Cannot allocate decoder graph metadata");
++    ggml_cgraph * gf = ggml_new_graph_custom(ctx, 16384, false);
+ 
+     ggml_tensor * mel_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, T_mel, MEL);
+     ggml_set_name(mel_in, "mel_in"); ggml_set_input(mel_in);
+-    ggml_tensor * s_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, T_stft, NFFT2);
+-    ggml_set_name(s_in, "s_in"); ggml_set_input(s_in);
++    auto* source_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, int64_t(source.size()), 1);
++    ggml_set_input(source_in);
++    auto* source_pad = reflect_pad_1d(ctx, source_in, n_fft / 2, n_fft / 2);
++    auto* s_in = conv1d_f32(ctx, weights.stft, source_pad, hop, 0, 1);
++    const int T_stft = static_cast<int>(s_in->ne[0]);
+ 
+-    struct inv_entry { std::string gn; std::vector<float> data; };
+-    std::vector<inv_entry> inv_alphas;
+     auto mk_inv = [&](const std::string & pref, int C) {
+-        std::string gn = "inv_" + pref;
+-        auto inv = invert_alpha_cpu(m, pref);
+-        ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, C);
+-        ggml_set_name(t, gn.c_str()); ggml_set_input(t);
+-        inv_alphas.push_back({gn, std::move(inv)});
++        auto* t = weights.inverse.at(pref);
++        if (ggml_nelements(t) != C) throw std::runtime_error("Invalid HiFT activation width");
+         return t;
+     };
+ 
+@@ -1558,16 +1714,13 @@ static std::vector<float> run_hift_decode(const model_ctx & m,
+     ggml_tensor * imag = ggml_mul(ctx, mag, ggml_sin(ctx, ph));
+     ggml_tensor * spec = ggml_concat(ctx, real, imag, 1);
+ 
+-    auto window = build_hann_window(n_fft, true);
+-    auto ik = build_istft_kernel(n_fft, window);
++    static const auto window = build_hann_window(n_fft, true);
+     auto ws = build_window_sum(T_stft, n_fft, hop, window);
+ 
+-    ggml_tensor * istft_k = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_fft, 1, 2 * F);
+-    ggml_set_name(istft_k, "istft_k"); ggml_set_input(istft_k);
+     ggml_tensor * ws_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (int)ws.size(), 1);
+     ggml_set_name(ws_in, "w_sum"); ggml_set_input(ws_in);
+ 
+-    ggml_tensor * y = ggml_conv_transpose_1d(ctx, istft_k, spec, hop, 0, 1);
++    ggml_tensor * y = ggml_conv_transpose_1d(ctx, weights.istft, spec, hop, 0, 1);
+     y = ggml_div(ctx, y, ws_in);
+     int pad_amt = n_fft / 2;
+     int L_wav = (int)ws.size() - n_fft;
+@@ -1576,22 +1729,24 @@ static std::vector<float> run_hift_decode(const model_ctx & m,
+     y_trim = ggml_clamp(ctx, y_trim, -0.99f, 0.99f);
+     ggml_set_name(y_trim, "wav"); ggml_set_output(y_trim);
+     ggml_build_forward_expand(gf, y_trim);
+-
+-    ggml_gallocr_t allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(m.backend));
+-    ggml_gallocr_reserve(allocr, gf);
+-    ggml_gallocr_alloc_graph(allocr, gf);
+-    ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "mel_in"), mel.data(), 0, mel.size()*sizeof(float));
+-    ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "s_in"), s_stft.data(), 0, s_stft.size()*sizeof(float));
+-    ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "istft_k"), ik.data(), 0, ik.size()*sizeof(float));
+-    ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "w_sum"), ws.data(), 0, ws.size()*sizeof(float));
+-    for (auto & ia : inv_alphas)
+-        ggml_backend_tensor_set(ggml_graph_get_tensor(gf, ia.gn.c_str()), ia.data.data(), 0, ia.data.size()*sizeof(float));
++    if (repeated) {
++        auto next = std::make_unique<hop_graph>();
++        next->source = source_in;
++        next->sum_input = ws_in;
++        next->window_sum = std::move(ws);
++        next->prepare(m.workspace(), context.release(), gf, mel_in, y_trim);
++        m.hop_hift = std::move(next);
++        return m.hop_hift->run(m.backend, mel, source.data());
++    }
++
++    m.allocate_scratch(gf);
++    ggml_backend_tensor_set(mel_in, mel.data(), 0, mel.size()*sizeof(float));
++    ggml_backend_tensor_set(source_in, source.data(), 0, source.size() * sizeof(float));
++    ggml_backend_tensor_set(ws_in, ws.data(), 0, ws.size()*sizeof(float));
+     compute(m.backend, gf);
+ 
+     std::vector<float> wav(ggml_nelements(y_trim));
+     ggml_backend_tensor_get(y_trim, wav.data(), 0, ggml_nbytes(y_trim));
+-    ggml_gallocr_free(allocr);
+-    ggml_free(ctx);
+     return wav;
+ }
+ 
+@@ -1656,7 +1811,7 @@ int s3gen_synthesize_to_wav(
+     const std::string & gguf_path = opts.s3gen_gguf_path;
+     const std::string & ref_dir   = opts.ref_dir;
+     const std::string & out_path  = opts.out_wav_path;
+-    const int  seed       = opts.seed;
++    const uint32_t seed   = opts.seed;
+     const int  sr         = opts.sr;
+     const bool debug_mode = opts.debug;
+     const bool verbose    = opts.verbose;
+@@ -1706,7 +1861,9 @@ int s3gen_synthesize_to_wav(
+     std::vector<float>   pf_data;
+     int pf_rows = 0;  // mel_len1
+ 
+-    if (ref_dir.empty() && opts.embedding_override.empty() && opts.prompt_feat_override.empty()
++    if (opts.mazzle_prompt_feat && opts.mazzle_prompt_tokens && opts.mazzle_embedding) {
++        pf_rows = opts.prompt_feat_rows_override;
++    } else if (ref_dir.empty() && opts.embedding_override.empty() && opts.prompt_feat_override.empty()
+         && opts.prompt_token_override.empty()) {
+         vlog("No --ref-dir given; loading built-in voice from GGUF.\n");
+     } else {
+@@ -1770,7 +1927,7 @@ int s3gen_synthesize_to_wav(
+         const double load_ms = s3gen_model_cache_last_load_ms();
+         // Only emit the BENCH line on an actual GGUF load — on cache hits
+         // the value is always 0 and repeating it per chunk adds noise.
+-        if (load_ms > 0.0 || verbose) {
++        if (verbose && load_ms > 0.0) {
+             fprintf(stderr, "BENCH: S3GEN_LOAD_MS=%.0f\n", load_ms);
+         }
+     }
+@@ -1788,7 +1945,7 @@ int s3gen_synthesize_to_wav(
+     // NB: `ref_dir.empty()` alone is NOT a valid check here — --reference-audio
+     // by itself (no --ref-dir) legitimately fills all three via the C++
+     // override path, and we must not overwrite those.
+-    if (pt_data.empty() && emb_data.empty() && pf_data.empty()) {
++    if (!opts.mazzle_prompt_feat && pt_data.empty() && emb_data.empty() && pf_data.empty()) {
+         ggml_tensor * t_emb = find_tensor(m, "s3gen/builtin/embedding");
+         ggml_tensor * t_pt  = find_tensor(m, "s3gen/builtin/prompt_token");
+         ggml_tensor * t_pf  = find_tensor(m, "s3gen/builtin/prompt_feat");
+@@ -1805,45 +1962,27 @@ int s3gen_synthesize_to_wav(
+     }
+     double pipeline_t0 = now_ms();
+ 
+-    const int D = 512;
+     const int MEL = 80;
+ 
+     // 1) Concat prompt_token + padded speech_tokens
+-    int n_prompt = (int)pt_data.size();
++    const auto& prompt_tokens = opts.mazzle_prompt_tokens ? *opts.mazzle_prompt_tokens : pt_data;
++    const auto& prompt_features = opts.mazzle_prompt_feat ? *opts.mazzle_prompt_feat : pf_data;
++    const auto& prompt_embedding = opts.mazzle_embedding ? *opts.mazzle_embedding : emb_data;
++    int n_prompt = static_cast<int>(prompt_tokens.size());
+     int n_total = n_prompt + (int)padded.size();
+     vlog("n_prompt=%d n_speech_padded=%zu n_total=%d\n", n_prompt, padded.size(), n_total);
+ 
+     std::vector<int32_t> flow_tokens(n_total);
+-    std::memcpy(flow_tokens.data(), pt_data.data(), n_prompt * sizeof(int32_t));
++    std::memcpy(flow_tokens.data(), prompt_tokens.data(), n_prompt * sizeof(int32_t));
+     std::memcpy(flow_tokens.data() + n_prompt, padded.data(), padded.size() * sizeof(int32_t));
+ 
+-    // 2) input_embedding lookup + multiply by mask
+-    vlog("Running input_embedding...\n");
+-    ggml_tensor * emb_w = find_tensor(m, "flow/input_embedding");
+-    std::vector<float> emb_w_data(ggml_nelements(emb_w));
+-    ggml_backend_tensor_get(emb_w, emb_w_data.data(), 0, ggml_nbytes(emb_w));
+-    vlog("  emb_w ne=[%lld, %lld]\n", (long long)emb_w->ne[0], (long long)emb_w->ne[1]);
+-    int vocab_size = (int)emb_w->ne[1];
+-    std::vector<float> input_embed(n_total * D);
+-    for (int i = 0; i < n_total; ++i) {
+-        int32_t tok = flow_tokens[i];
+-        if (tok < 0) tok = 0;
+-        if (tok >= vocab_size) {
+-            fprintf(stderr, "warning: token %d out of range (vocab=%d), clamping\n", tok, vocab_size);
+-            tok = vocab_size - 1;
+-        }
+-        std::memcpy(input_embed.data() + i * D, emb_w_data.data() + (size_t)tok * D, D * sizeof(float));
+-    }
+-    if (debug_mode) {
+-        fprintf(stderr, "  token[0]=%d lookup: %.6f %.6f %.6f %.6f %.6f\n",
+-                flow_tokens[0],
+-                input_embed[0], input_embed[1], input_embed[2], input_embed[3], input_embed[4]);
+-    }
+-
+-    // 3) Run encoder -> mu_T (numpy (T_mu, 80) layout, to match encoder_proj.npy)
++    // The token table is already resident on the device. Gather rows at
++    // the head of the encoder instead of copying the whole table per hop.
++    std::vector<float> input_embed;
+     vlog("Running encoder (T=%d)...\n", n_total);
+     double encoder_t0 = now_ms();
+-    std::vector<float> mu_T = run_encoder(m, input_embed, n_total, D);
++    if (opts.check_cancel) opts.check_cancel();
++    std::vector<float> mu_T = run_encoder(m, flow_tokens, debug_mode ? &input_embed : nullptr);
+     vlog("  [encoder] %.1f ms\n", now_ms() - encoder_t0);
+     int T_mu = 2 * n_total;
+     vlog("  encoder output: (%d, 80) = %zu floats\n", T_mu, mu_T.size());
+@@ -1910,24 +2049,26 @@ int s3gen_synthesize_to_wav(
+ 
+     // 4) Speaker embedding: F.normalize + spk_embed_affine_layer
+     vlog("Computing speaker embedding...\n");
+-    const float * emb_raw = emb_data.data();
+-    float norm = 0.0f;
+-    for (int i = 0; i < 192; ++i) norm += emb_raw[i] * emb_raw[i];
+-    norm = std::sqrt(norm + 1e-12f);
+-    std::vector<float> emb_norm(192);
+-    for (int i = 0; i < 192; ++i) emb_norm[i] = emb_raw[i] / norm;
+-
+-    ggml_tensor * saw = find_tensor(m, "flow/spk_embed_affine/w");  // (80, 192) numpy -> ne=[192, 80]
+-    ggml_tensor * sab = find_tensor(m, "flow/spk_embed_affine/b");  // (80,)
+-    std::vector<float> saw_data(ggml_nelements(saw)), sab_data(ggml_nelements(sab));
+-    ggml_backend_tensor_get(saw, saw_data.data(), 0, ggml_nbytes(saw));
+-    ggml_backend_tensor_get(sab, sab_data.data(), 0, ggml_nbytes(sab));
+-    std::vector<float> spks(MEL, 0.0f);
+-    for (int o = 0; o < MEL; ++o) {
+-        float acc = sab_data[o];
+-        for (int i = 0; i < 192; ++i) acc += saw_data[o * 192 + i] * emb_norm[i];
+-        spks[o] = acc;
++    if (m.projected_speaker.empty() || prompt_embedding != m.reference_embedding) {
++        if (prompt_embedding.size() != 192)
++            throw std::runtime_error("Invalid decoder speaker embedding");
++        float norm = 0.0f;
++        for (float v : prompt_embedding) norm += v * v;
++        norm = std::sqrt(norm + 1e-12f);
++        ggml_tensor* weight = find_tensor(m, "flow/spk_embed_affine/w");
++        ggml_tensor* bias = find_tensor(m, "flow/spk_embed_affine/b");
++        std::vector<float> values(ggml_nelements(weight));
++        std::vector<float> projected(ggml_nelements(bias));
++        ggml_backend_tensor_get(weight, values.data(), 0, ggml_nbytes(weight));
++        ggml_backend_tensor_get(bias, projected.data(), 0, ggml_nbytes(bias));
++        for (int out = 0; out < MEL; ++out) {
++            for (int i = 0; i < 192; ++i)
++                projected[out] += values[out * 192 + i] * (prompt_embedding[i] / norm);
++        }
++        m.reference_embedding = prompt_embedding;
++        m.projected_speaker = std::move(projected);
+     }
++    const auto& spks = m.projected_speaker;
+ 
+     // 5) Build cond: zeros(T_mu, 80), fill first mel_len1 rows with prompt_feat
+     int mel_len1 = pf_rows;
+@@ -1939,7 +2080,7 @@ int s3gen_synthesize_to_wav(
+     // pf is (mel_len1, 80) numpy = ne=[80, mel_len1] in ggml. We want cond ne=[T_mu, MEL].
+     // In memory ggml ne=[T_mu, MEL] means [t0_m0, t1_m0, ..., t_Tmu-1_m0, t0_m1, ...].
+     // So cond[m, t] = pf[t, m].
+-    const float * pf_raw = pf_data.data();
++    const float * pf_raw = prompt_features.data();
+     for (int m2 = 0; m2 < MEL; ++m2)
+         for (int t = 0; t < mel_len1; ++t)
+             cond[m2 * T_mu + t] = pf_raw[t * MEL + m2];
+@@ -1992,11 +2133,11 @@ int s3gen_synthesize_to_wav(
+     //                        region is implicitly conditioned through `cond`
+     //                        instead of via an extra noise tensor.
+     const bool meanflow = m.meanflow;
+-    vlog("Initializing CFM noise (seed=%d, %s)...\n", seed,
++    vlog("Initializing CFM noise (seed=%u, %s)...\n", seed,
+             meanflow ? "meanflow" : "standard CFM + CFG");
+     std::vector<float> z(T_mu * MEL);
+-    int n_speech_part = 2 * (int)padded.size();
+-    int prompt_len_in_mu = T_mu - n_speech_part;
++    const int prompt_len_in_mu = 2 * n_prompt;
++    const int n_speech_part = T_mu - prompt_len_in_mu;
+     vlog("  T_mu=%d prompt_len_in_mu=%d n_speech_part=%d\n",
+             T_mu, prompt_len_in_mu, n_speech_part);
+     if (!opts.cfm_z0_override.empty()) {
+@@ -2064,20 +2205,33 @@ int s3gen_synthesize_to_wav(
+     const bool use_b2 = (!meanflow) && (cfg_rate != 0.0f) &&
+                         !ggml_backend_is_cpu(m.backend);
+ 
+-    cfm_estimator_cache cfm_cache;
++    if (!m.cfm_cache) m.cfm_cache = std::make_unique<cfm_estimator_cache>();
++    auto& cfm_cache = *m.cfm_cache;
+     double cfm_t0 = now_ms();
+     for (size_t s = 0; s < t_span.size() - 1; ++s) {
+         float t = t_span[s], r = t_span[s + 1];
+         float dt = r - t;
+         vlog("CFM step %zu: t=%g r=%g dt=%g...\n", s, t, r, dt);
+-        auto t_mlp = compute_time_mlp(m, t);
+-        std::vector<float> t_emb;
++        if (opts.check_cancel) opts.check_cancel();
++        std::vector<float> uncached;
++        const std::vector<float>* embedding;
+         if (meanflow) {
+-            auto r_mlp = compute_time_mlp(m, r);
+-            t_emb = compute_time_mixed(m, t_mlp, r_mlp);
++            // Turbo uses the same (time, next time) pairs for every hop.
++            const auto key = std::make_pair(t, r);
++            auto found = m.time_embeddings.find(key);
++            if (found == m.time_embeddings.end()) {
++                auto t_mlp = compute_time_mlp(m, t);
++                auto r_mlp = compute_time_mlp(m, r);
++                auto values = compute_time_mixed(m, t_mlp, r_mlp);
++                if (m.time_embeddings.size() >= 16) m.time_embeddings.clear();
++                found = m.time_embeddings.emplace(key, std::move(values)).first;
++            }
++            embedding = &found->second;
+         } else {
+-            t_emb = std::move(t_mlp);
++            uncached = compute_time_mlp(m, t);
++            embedding = &uncached;
+         }
++        const auto& t_emb = *embedding;
+ 
+         if (debug_mode && meanflow) {
+             npy_array ref = npy_load(ref_dir + "/cfm_t_mix_call" + std::to_string(s) + ".npy");
+@@ -2182,6 +2336,29 @@ int s3gen_synthesize_to_wav(
+         for (int t = 0; t < T_mel; ++t)
+             mel[m2 * T_mel + t] = z[m2 * T_mu + (t + mel_off)];
+ 
++    if (opts.mazzle_mel_cache) {
++        constexpr int cached_frames = 8;
++        auto& cache = *opts.mazzle_mel_cache;
++        if (!cache.empty()) {
++            std::vector<float> joined((T_mel + cached_frames) * MEL);
++            for (int channel = 0; channel < MEL; ++channel) {
++                auto output = joined.begin() + channel * (T_mel + cached_frames);
++                std::copy_n(cache.begin() + channel * cached_frames, cached_frames, output);
++                std::copy_n(mel.begin() + channel * T_mel, T_mel, output + cached_frames);
++            }
++            mel = std::move(joined);
++            T_mel += cached_frames;
++        }
++        if (!opts.finalize) {
++            if (T_mel < cached_frames) return 1;
++            cache.resize(cached_frames * MEL);
++            for (int channel = 0; channel < MEL; ++channel) {
++                std::copy_n(mel.begin() + (channel + 1) * T_mel - cached_frames, cached_frames,
++                            cache.begin() + channel * cached_frames);
++            }
++        }
++    }
++
+     if (!opts.dump_mel_path.empty()) {
+         std::vector<float> mel_tn((size_t)T_mel * MEL);
+         for (int t = 0; t < T_mel; ++t)
+@@ -2210,7 +2387,9 @@ int s3gen_synthesize_to_wav(
+     double hift_t0 = now_ms();
+     vlog("Running f0_predictor...\n");
+     double t0 = now_ms();
+-    auto f0 = run_f0_predictor(m_hift, mel, T_mel);
++    if (opts.check_cancel) opts.check_cancel();
++    const bool repeated = !opts.finalize && opts.mazzle_mel_cache && skip > 0;
++    auto f0 = run_f0_predictor(m_hift, mel, T_mel, repeated);
+     vlog("  [f0_predictor] %.1f ms\n", now_ms() - t0);
+     int upsample = 8 * 5 * 3 * 4;
+     int T_wav = T_mel * upsample;
+@@ -2220,13 +2399,16 @@ int s3gen_synthesize_to_wav(
+ 
+     vlog("Running SineGen...\n");
+     t0 = now_ms();
+-    std::vector<float> l_linear_w(9);
+-    ggml_tensor * llw = find_tensor(m_hift, "hift/m_source/l_linear/weight");
+-    ggml_tensor * llb = find_tensor(m_hift, "hift/m_source/l_linear/bias");
+-    ggml_backend_tensor_get(llw, l_linear_w.data(), 0, 9 * sizeof(float));
+-    float l_linear_b;
+-    ggml_backend_tensor_get(llb, &l_linear_b, 0, sizeof(float));
+-    auto src = sinegen_source(f0_up, sr, 8, 0.1f, 0.003f, 10.0f, l_linear_w, l_linear_b, (uint32_t)(seed + 1));
++    if (m_hift.sinegen_weights.empty()) {
++        auto* weight = find_tensor(m_hift, "hift/m_source/l_linear/weight");
++        auto* bias = find_tensor(m_hift, "hift/m_source/l_linear/bias");
++        std::vector<float> values(9);
++        ggml_backend_tensor_get(weight, values.data(), 0, values.size() * sizeof(float));
++        ggml_backend_tensor_get(bias, &m_hift.sinegen_bias, 0, sizeof(float));
++        m_hift.sinegen_weights = std::move(values);
++    }
++    auto src = sinegen_source(f0_up, sr, 8, 0.1f, 0.003f, 10.0f,
++                             m_hift.sinegen_weights, m_hift.sinegen_bias, seed + 1u);
+     vlog("  [sinegen] %.1f ms\n", now_ms() - t0);
+ 
+     // Streaming: splice in the previous chunk's source tail so the F0 phase
+@@ -2245,15 +2427,10 @@ int s3gen_synthesize_to_wav(
+         opts.hift_source_tail_out->assign(src.end() - tail_n, src.end());
+     }
+ 
+-    vlog("Running STFT...\n");
+-    t0 = now_ms();
+-    auto s_stft = run_stft(m_hift, src);
+-    vlog("  [stft] %.1f ms\n", now_ms() - t0);
+-    int T_stft = (int)(s_stft.size() / 18);
+-
+-    vlog("Running HiFT decode...\n");
++    vlog("Running HiFT STFT and decode...\n");
+     t0 = now_ms();
+-    auto wav = run_hift_decode(m_hift, mel, T_mel, s_stft, T_stft);
++    if (opts.check_cancel) opts.check_cancel();
++    auto wav = run_hift_decode(m_hift, mel, T_mel, src, repeated);
+     vlog("  [hift_decode] %.1f ms\n", now_ms() - t0);
+     vlog("  [hift_total] %.1f ms\n", now_ms() - hift_t0);
+     vlog("  wav: %zu samples (%.3fs @ %d Hz)\n", wav.size(), (float)wav.size() / sr, sr);
+@@ -2277,7 +2454,7 @@ int s3gen_synthesize_to_wav(
+ 
+     double pipeline_total = now_ms() - pipeline_t0;
+     double audio_ms = 1000.0 * wav.size() / sr;
+-    fprintf(stderr, "BENCH: S3GEN_INFER_MS=%.0f AUDIO_MS=%.0f\n", pipeline_total, audio_ms);
++    if (verbose) fprintf(stderr, "BENCH: S3GEN_INFER_MS=%.0f AUDIO_MS=%.0f\n", pipeline_total, audio_ms);
+     vlog("\n=== pipeline: %.1f ms for %.1f ms of audio (RTF=%.2f, %.1fx %s) ===\n",
+          pipeline_total, audio_ms,
+          pipeline_total / audio_ms,
+@@ -2285,7 +2462,8 @@ int s3gen_synthesize_to_wav(
+          audio_ms >= pipeline_total ? "faster than real-time" : "slower than real-time");
+ 
+     if (opts.pcm_out) {
+-        *opts.pcm_out = wav;
++        if (out_path.empty()) *opts.pcm_out = std::move(wav);
++        else *opts.pcm_out = wav;
+     }
+     if (!out_path.empty()) {
+         write_wav(out_path, wav, sr);
+@@ -2294,9 +2472,13 @@ int s3gen_synthesize_to_wav(
+     return 0;
+ }
+ 
++void s3gen_preload_or_throw(const std::string & path, int n_gpu_layers) {
++    (void)s3gen_model_cache_get(path, n_gpu_layers, /*verbose=*/false);
++}
++
+ int s3gen_preload(const std::string & s3gen_gguf_path, int n_gpu_layers) {
+     try {
+-        (void)s3gen_model_cache_get(s3gen_gguf_path, n_gpu_layers, /*verbose=*/false);
++        s3gen_preload_or_throw(s3gen_gguf_path, n_gpu_layers);
+         return 0;
+     } catch (const std::exception & e) {
+         fprintf(stderr, "s3gen_preload: %s\n", e.what());
+@@ -2304,6 +2486,18 @@ int s3gen_preload(const std::string & s3gen_gguf_path, int n_gpu_layers) {
+     }
+ }
+ 
++void s3gen_trim_workspace() {
++    std::lock_guard<std::mutex> lk(g_s3gen_cache_mu);
++    if (!g_s3gen_cache_entry) return;
++    auto& m = *g_s3gen_cache_entry->m;
++    ggml_backend_synchronize(m.backend);
++    if (m.scratch) ggml_gallocr_free(m.scratch);
++    m.scratch = nullptr;
++    m.hop_f0.reset();
++    m.hop_hift.reset();
++    m.cfm_cache.reset();
++}
++
+ void s3gen_unload() {
+     s3gen_model_cache_release();
+ }
+diff --git a/src/main.cpp b/src/main.cpp
+index aa87cc7..fe0a4a3 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -1,3 +1,6 @@
++#ifdef MAZZLE_CHATTERBOX_VULKAN
++extern "C" int MazzleChatterboxVkIndex();
++#endif
+ #include "gpt2_bpe.h"
+ #include "mtl_tokenizer.h"
+ #include "ggml.h"
+@@ -305,12 +308,19 @@ ggml_backend_t init_backend(int n_gpu_layers) {
+ #endif
+ #ifdef GGML_USE_VULKAN
+     if (n_gpu_layers > 0) {
+-        auto * b = ggml_backend_vk_init(0);
++        if (ggml_backend_vk_get_device_count() == 0)
++            throw std::runtime_error("No compatible Vulkan GPU is available");
++#ifdef MAZZLE_CHATTERBOX_VULKAN
++        const int gpu = MazzleChatterboxVkIndex();
++#else
++        const int gpu = 0;
++#endif
++        auto * b = ggml_backend_vk_init(gpu);
+         if (b) {
+             if (v) {
+                 char desc[256] = {0};
+-                ggml_backend_vk_get_device_description(0, desc, sizeof(desc));
+-                fprintf(stderr, "%s: using Vulkan backend (device 0: %s)\n", __func__, desc);
++                ggml_backend_vk_get_device_description(gpu, desc, sizeof(desc));
++                fprintf(stderr, "%s: using Vulkan backend (device %d: %s)\n", __func__, gpu, desc);
+             }
+             return b;
+         }
+@@ -335,6 +345,9 @@ ggml_backend_t init_backend(int n_gpu_layers) {
+             }
+         }
+     }
++#endif
++#ifdef MAZZLE_CHATTERBOX_VULKAN
++    if (n_gpu_layers > 0) throw std::runtime_error("Vulkan language backend initialization failed");
+ #endif
+     auto * b = ggml_backend_cpu_init();
+     if (!b) throw std::runtime_error("ggml_backend_cpu_init() failed");
+@@ -404,6 +417,7 @@ bool load_model_gguf(const std::string & path, chatterbox_model & model, int req
+             model.tensors[name] = dst;
+         }
+         model.buffer_w = ggml_backend_alloc_ctx_tensors(model.ctx_w, model.backend);
++        if (!model.buffer_w) throw std::runtime_error("Cannot allocate language weights on Vulkan");
+         for (ggml_tensor * cur = ggml_get_first_tensor(model.ctx_w); cur; cur = ggml_get_next_tensor(model.ctx_w, cur)) {
+             ggml_tensor * src = ggml_get_tensor(tmp_ctx, ggml_get_name(cur));
+             ggml_backend_tensor_set(cur, ggml_get_data(src), 0, ggml_nbytes(src));
+@@ -442,9 +456,11 @@ bool load_model_gguf(const std::string & path, chatterbox_model & model, int req
+         ggml_init_params kv_params = { ggml_tensor_overhead() * 2, nullptr, true };
+         model.ctx_kv = ggml_init(kv_params);
+         int64_t n_elements = (int64_t) hp.n_embd * hp.n_layer * hp.n_ctx;
+-        model.memory_k = ggml_new_tensor_1d(model.ctx_kv, GGML_TYPE_F32, n_elements);
+-        model.memory_v = ggml_new_tensor_1d(model.ctx_kv, GGML_TYPE_F32, n_elements);
++        if (!model.ctx_kv) throw std::runtime_error("Cannot create language KV cache metadata");
++        model.memory_k = ggml_new_tensor_1d(model.ctx_kv, GGML_TYPE_F16, n_elements);
++        model.memory_v = ggml_new_tensor_1d(model.ctx_kv, GGML_TYPE_F16, n_elements);
+         model.buffer_kv = ggml_backend_alloc_ctx_tensors(model.ctx_kv, model.backend);
++        if (!model.buffer_kv) throw std::runtime_error("Cannot allocate language KV cache on Vulkan");
+ 
+         if (g_log_verbose) fprintf(stderr, "%s: ctx=%d embd=%d layers=%d heads=%d text_vocab=%d speech_vocab=%d cond_prompt=%d\n",
+                 __func__, hp.n_ctx, hp.n_embd, hp.n_layer, hp.n_head,
+@@ -507,8 +523,9 @@ static ggml_tensor * build_transformer_core(
+     // permute+cont — which was the main reason an earlier FA attempt regressed
+     // on the T3 step path.
+     const size_t kv_layer_elems  = (size_t) HD * n_ctx * n_head;  // same as n_embd * n_ctx
+-    const size_t kv_head_stride  = (size_t) HD * n_ctx * sizeof(float);
+-    const size_t kv_pos_stride   = (size_t) HD * sizeof(float);
++    const size_t kv_element_size = ggml_type_size(model.memory_k->type);
++    const size_t kv_head_stride  = (size_t) HD * n_ctx * kv_element_size;
++    const size_t kv_pos_stride   = (size_t) HD * kv_element_size;
+ 
+     // Causal attention mask for flash_attn_ext.  Shape [n_kv, N] broadcast
+     // over heads, F16 (Metal FA requires F16 masks; CPU / CUDA / Vulkan all
+@@ -551,7 +568,7 @@ static ggml_tensor * build_transformer_core(
+         // KV cache append: write the [HD, N, n_head] source into a strided
+         // [HD, N, n_head] view of the cache starting at position n_past.
+         // One kernel launch per tensor.
+-        const size_t layer_off = (size_t) il * kv_layer_elems * sizeof(float);
++        const size_t layer_off = (size_t) il * kv_layer_elems * kv_element_size;
+         {
+             ggml_tensor * k_dst = ggml_view_3d(ctx, model.memory_k,
+                 HD, N, n_head,
+@@ -673,8 +690,7 @@ bool eval_prompt(
+         return false;
+     }
+     ggml_cgraph * gf = build_prompt_graph(model, (int)text_tokens.size());
+-    ggml_gallocr_reserve(allocr, gf);
+-    ggml_gallocr_alloc_graph(allocr, gf);
++    if (!ggml_gallocr_alloc_graph(allocr, gf)) return false;
+ 
+     ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "text_tokens"), text_tokens.data(), 0, text_tokens.size()*sizeof(int32_t));
+     int32_t st = model.hparams.start_speech_token;
+@@ -701,7 +717,14 @@ bool eval_prompt(
+     }
+ 
+     if (ggml_backend_is_cpu(model.backend)) ggml_backend_cpu_set_n_threads(model.backend, n_threads);
+-    ggml_backend_graph_compute(model.backend, gf);
++#ifdef MAZZLE_CHATTERBOX_VULKAN
++    for (int index = 0; index < ggml_graph_n_nodes(gf); ++index) {
++        const auto* node = ggml_graph_node(gf, index);
++        if (!ggml_backend_supports_op(model.backend, node))
++            throw std::runtime_error(std::string("Vulkan does not support language operation ") + ggml_op_desc(node));
++    }
++#endif
++    if (ggml_backend_graph_compute(model.backend, gf) != GGML_STATUS_SUCCESS) return false;
+ 
+     ggml_tensor * logits = ggml_graph_get_tensor(gf, "logits");
+     logits_out.resize(model.hparams.n_speech_vocab);
+@@ -716,15 +739,21 @@ bool eval_step(
+     int n_past, int32_t token, std::vector<float> & logits_out) {
+ 
+     ggml_cgraph * gf = build_step_graph(model, n_past);
+-    ggml_gallocr_reserve(allocr, gf);
+-    ggml_gallocr_alloc_graph(allocr, gf);
++    if (!ggml_gallocr_alloc_graph(allocr, gf)) return false;
+ 
+     ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "speech_token"), &token, 0, sizeof(token));
+     int32_t position = n_past;
+     ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "position"), &position, 0, sizeof(position));
+ 
+     if (ggml_backend_is_cpu(model.backend)) ggml_backend_cpu_set_n_threads(model.backend, n_threads);
+-    ggml_backend_graph_compute(model.backend, gf);
++#ifdef MAZZLE_CHATTERBOX_VULKAN
++    for (int index = 0; index < ggml_graph_n_nodes(gf); ++index) {
++        const auto* node = ggml_graph_node(gf, index);
++        if (!ggml_backend_supports_op(model.backend, node))
++            throw std::runtime_error(std::string("Vulkan does not support language operation ") + ggml_op_desc(node));
++    }
++#endif
++    if (ggml_backend_graph_compute(model.backend, gf) != GGML_STATUS_SUCCESS) return false;
+ 
+     ggml_tensor * logits = ggml_graph_get_tensor(gf, "logits");
+     logits_out.resize(model.hparams.n_speech_vocab);
+diff --git a/src/s3tokenizer.cpp b/src/s3tokenizer.cpp
+index a6d1a12..b60f2b9 100644
+--- a/src/s3tokenizer.cpp
++++ b/src/s3tokenizer.cpp
+@@ -36,9 +36,15 @@ bool s3tokv2_load(const std::string & path, s3tokv2_weights & w)
+     gguf_init_params gp = { /*.no_alloc=*/ false, /*.ctx=*/ &tmp };
+     gguf_context * g = gguf_init_from_file(path.c_str(), gp);
+     if (!g) { fprintf(stderr, "s3tokv2_load: cannot open %s\n", path.c_str()); return false; }
+-    if (gguf_find_key(g, "s3tokv2.n_audio_state") < 0) {
+-        gguf_free(g); if (tmp) ggml_free(tmp); return false;
+-    }
++    const bool loaded = s3tokv2_load(g, tmp, w);
++    gguf_free(g);
++    ggml_free(tmp);
++    return loaded;
++}
++
++bool s3tokv2_load(gguf_context* g, ggml_context* tmp, s3tokv2_weights& w)
++{
++    if (gguf_find_key(g, "s3tokv2.n_audio_state") < 0) return false;
+     auto u32 = [&](const char * k, uint32_t fb) {
+         int64_t id = gguf_find_key(g, k);
+         return id < 0 ? fb : gguf_get_val_u32(g, id);
+@@ -94,7 +100,6 @@ bool s3tokv2_load(const std::string & path, s3tokv2_weights & w)
+     ok &= copy_f32(tmp, "s3tokv2/quantizer/_codebook/project_down/weight", w.fsq_w);
+     ok &= copy_f32(tmp, "s3tokv2/quantizer/_codebook/project_down/bias",   w.fsq_b);
+ 
+-    gguf_free(g); if (tmp) ggml_free(tmp);
+     return ok;
+ }
+ 
+@@ -448,12 +453,12 @@ static ggml_tensor * build_encoder_graph(encoder_ctx & ec,
+     // bias to ne=[1, C_out] first.
+     ggml_tensor * x = conv1d_f32(ctx, ec.conv1_w, ec.mel_in, /*s0=*/w.conv_stride, /*p0=*/1, /*d0=*/1);
+     x = ggml_add(ctx, x, ggml_reshape_2d(ctx, ec.conv1_b, 1, w.n_state));
+-    x = ggml_gelu(ctx, x);
++    x = ggml_gelu_erf(ctx, x);
+ 
+     // Conv1d #2
+     ggml_tensor * y = conv1d_f32(ctx, ec.conv2_w, x, /*s0=*/w.conv_stride, /*p0=*/1, /*d0=*/1);
+     y = ggml_add(ctx, y, ggml_reshape_2d(ctx, ec.conv2_b, 1, w.n_state));
+-    y = ggml_gelu(ctx, y);
++    y = ggml_gelu_erf(ctx, y);
+     // y ne = (T2, n_state) — time is innermost (ggml conv layout).
+     //
+     // Transpose to the "transformer" layout (channels innermost).  This lets
+@@ -547,7 +552,7 @@ static ggml_tensor * build_encoder_graph(encoder_ctx & ec,
+         // MLP branch.
+         ggml_tensor * ln2 = layer_norm(ctx, h, B.mlp_ln_w, B.mlp_ln_b);
+         ggml_tensor * m = linear(ctx, ln2, B.mlp0_w, B.mlp0_b);
+-        m = ggml_gelu(ctx, m);
++        m = ggml_gelu_erf(ctx, m);
+         m = linear(ctx, m, B.mlp2_w, B.mlp2_b);
+         h = ggml_add(ctx, h, m);
+     }
+diff --git a/src/s3tokenizer.h b/src/s3tokenizer.h
+index 76af67d..190c5cb 100644
+--- a/src/s3tokenizer.h
++++ b/src/s3tokenizer.h
+@@ -113,3 +113,7 @@ bool s3tokv2_tokenize(const std::vector<float> & wav_16k,
+                       std::vector<int32_t> & out_tokens,
+                       int n_threads = 0,
+                       ggml_backend_t backend = nullptr);
++
++struct gguf_context;
++struct ggml_context;
++bool s3tokv2_load(gguf_context* model, ggml_context* tensors, s3tokv2_weights& weights);
+diff --git a/src/voice_encoder.cpp b/src/voice_encoder.cpp
+index da3fe39..9c1381d 100644
+--- a/src/voice_encoder.cpp
++++ b/src/voice_encoder.cpp
+@@ -62,6 +62,8 @@ bool voice_encoder_load(const std::string & t3_gguf_path,
+     out.n_mels         = (int)get_u32("voice_encoder.n_mels",       40);
+     out.hidden         = (int)get_u32("voice_encoder.hidden_size",  256);
+     out.embedding      = (int)get_u32("voice_encoder.embedding_size", out.hidden);
++    out.sample_rate = (int)get_u32("voice_encoder.sample_rate", 16000);
++    if (out.sample_rate != 16000) return false;
+     out.partial_frames = (int)get_u32("voice_encoder.partial_frames", 160);
+     out.overlap        = get_f32("voice_encoder.overlap",            0.5f);
+     out.rate           = get_f32("voice_encoder.rate",               1.3f);
+@@ -441,7 +443,7 @@ bool voice_encoder_embed(const std::vector<float> & wav_16k,
+ 
+     // 1. Mel extraction stays on CPU — small cost (~100-300 ms), well-
+     //    vectorised already, and keeps the graph input tensor simple.
+-    std::vector<float> mel = mel_extract_16k_40(wav_16k, w.mel_fb);
++    std::vector<float> mel = mel_extract_16k_40(trim_silence(wav_16k), w.mel_fb);
+     if (mel.empty()) {
+         fprintf(stderr, "voice_encoder_embed: mel extraction failed\n");
+         return false;
+@@ -450,7 +452,7 @@ bool voice_encoder_embed(const std::vector<float> & wav_16k,
+ 
+     // 2. Partial-window layout.
+     int n_wins, step, target_n;
+-    compute_partials(T_mel, w.partial_frames, w.rate, w.partial_frames,
++    compute_partials(T_mel, w.partial_frames, w.rate, w.sample_rate,
+                      w.overlap, w.min_coverage, n_wins, step, target_n);
+     if (target_n > T_mel) mel.resize((size_t) target_n * w.n_mels, 0.0f);
+     else if (target_n < T_mel) mel.resize((size_t) target_n * w.n_mels);
+diff --git a/src/voice_encoder.h b/src/voice_encoder.h
+index 39e78b3..d69bdd3 100644
+--- a/src/voice_encoder.h
++++ b/src/voice_encoder.h
+@@ -40,6 +40,7 @@ struct voice_encoder_weights {
+     std::vector<float> mel_fb;     // (n_mels, 201) librosa mel filterbank for 16k/400
+     // Inference knobs (loaded from GGUF metadata when available, otherwise the
+     // Python defaults matching VoiceEncConfig + embeds_from_wavs).
++    int   sample_rate = 16000;
+     int   partial_frames = 160;    // ve_partial_frames
+     float overlap        = 0.5f;
+     float rate           = 1.3f;   // resemble's default for embeds_from_wavs
+diff --git a/src/voice_features.cpp b/src/voice_features.cpp
+index 0ff3541..ed8d741 100644
+--- a/src/voice_features.cpp
++++ b/src/voice_features.cpp
+@@ -4,6 +4,7 @@
+ #include <cmath>
+ #include <cstdio>
+ #include <cstring>
++#include <filesystem>
+ #include <limits>
+ #include <vector>
+ 
+@@ -19,7 +20,13 @@ bool wav_load(const std::string & path,
+               int & out_sr)
+ {
+     drwav wav;
+-    if (!drwav_init_file(&wav, path.c_str(), nullptr)) {
++#ifdef _WIN32
++    const auto native_path = std::filesystem::u8path(path);
++    const bool opened = drwav_init_file_w(&wav, native_path.c_str(), nullptr);
++#else
++    const bool opened = drwav_init_file(&wav, path.c_str(), nullptr);
++#endif
++    if (!opened) {
+         fprintf(stderr, "wav_load: failed to open %s\n", path.c_str());
+         return false;
+     }
+@@ -245,6 +252,56 @@ std::vector<float> mel_extract_stft_hann_ggml(
+ std::vector<float> fbank_kaldi_80_ggml(const std::vector<float> & wav_16k,
+                                        const std::vector<float> & mel_fb);
+ 
++std::vector<float> trim_silence(const std::vector<float> & wav, float top_db,
++                                int frame_length, int hop_length)
++{
++    // librosa.effects.trim defaults: top_db=20 (VE), frame_length=2048, hop_length=512,
++    // centered RMS, amplitude_to_db amin=1e-5, ref=np.max.
++    if (wav.empty()) return {};
++    if (frame_length <= 0 || hop_length <= 0) throw std::runtime_error("trim");
++    const int n = (int)wav.size();
++    const int pad = frame_length / 2;
++    const int n_padded = n + 2 * pad;
++    if (n_padded < frame_length) return {};
++    const int n_frames = 1 + (n_padded - frame_length) / hop_length;
++    if (n_frames <= 0) return {};
++    std::vector<float> padded((size_t)n_padded, 0.0f);
++    std::copy(wav.begin(), wav.end(), padded.begin() + pad);
++    std::vector<float> rms((size_t)n_frames);
++    const float inv_len = 1.0f / (float)frame_length;
++    for (int i = 0; i < n_frames; ++i) {
++        const float * sl = padded.data() + (size_t)i * (size_t)hop_length;
++        float acc = 0.0f;
++        for (int k = 0; k < frame_length; ++k) {
++            const float v = sl[k];
++            acc += v * v;
++        }
++        rms[(size_t)i] = std::sqrt(acc * inv_len);
++    }
++    const float amin2 = 1e-5f * 1e-5f;
++    float ref = 0.0f;
++    for (float v : rms) {
++        const float a = std::fabs(v);
++        if (a > ref) ref = a;
++    }
++    const float log_ref = 10.0f * std::log10(std::max(amin2, ref * ref));
++    int first = -1;
++    int last = -1;
++    for (int i = 0; i < n_frames; ++i) {
++        const float mag = std::fabs(rms[(size_t)i]);
++        const float db = 10.0f * std::log10(std::max(amin2, mag * mag)) - log_ref;
++        if (db > -top_db) {
++            if (first < 0) first = i;
++            last = i;
++        }
++    }
++    if (first < 0) return {};
++    const int start = first * hop_length;
++    const int end = std::min(n, (last + 1) * hop_length);
++    if (start >= end || start < 0) return {};
++    return std::vector<float>(wav.begin() + start, wav.begin() + end);
++}
++
+ std::vector<float> mel_extract_24k_80(const std::vector<float> & wav_24k,
+                                       const std::vector<float> & mel_filterbank)
+ {
+diff --git a/src/voice_features.h b/src/voice_features.h
+index 9e33d33..ffb2c50 100644
+--- a/src/voice_features.h
++++ b/src/voice_features.h
+@@ -75,6 +75,10 @@ void normalise_lufs(std::vector<float> & wav, int sr, double target_lufs = -27.0
+ // convert-s3gen-to-gguf.py.
+ //
+ // Returns a row-major (T_mel, 80) tensor, where T_mel = (L_wav + 2*720 - 1920) / 480 + 1.
++// Centered RMS trim for speaker embedding only, as in embeds_from_wavs.
++std::vector<float> trim_silence(const std::vector<float>& wav, float top_db=20.f,
++                                int frame_length=2048, int hop_length=512);
++
+ std::vector<float> mel_extract_24k_80(const std::vector<float> & wav_24k,
+                                       const std::vector<float> & mel_filterbank);
+ 
