@@ -22,6 +22,13 @@
 #include "tts-cpp/chatterbox/s3gen_pipeline.h"
 #include "voice_encoder.h"
 #include "voice_features.h"
+#include "vulkan_gpu.h"
+
+extern "C" int MazzleVkDeviceInfo(int, uint8_t*, char*) noexcept;
+extern "C" int MazzleVkTakeFailure(size_t*, char*) noexcept;
+extern "C" int MazzleChatterboxVkIndex() {
+    return SpeechGpu::Index(MazzleVkDeviceInfo,MazzleVkTakeFailure);
+}
 
 namespace {
 // ggml imports Vulkan through this module's delay-import table. Keep the
