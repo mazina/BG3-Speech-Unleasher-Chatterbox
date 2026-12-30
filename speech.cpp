@@ -11,6 +11,8 @@
 #include <thread>
 #include <cmath>
 #include "speech.h"
+#include "native_diagnostics.h"
+#include <string_view>
 #include "vulkan_gpu.h"
 #include "native_audio.h"
 #include "cancel.h"
@@ -205,6 +207,15 @@ struct SpeechService::Impl {
  }
  ComPtr<IXAudio2> fullEngine;IXAudio2MasteringVoice* fullMaster=nullptr;uint64_t playbackOwner=0;bool fullEngineRunning=false;std::atomic_bool audioWake=false;
  std::thread worker; bool unloadPending=false,stopping=false,warmupPending=false,preferredStream=false; uint64_t next=1;
+ static NativeDiagnostics::Failure capabilityFailure(std::string_view reason) {
+    for (auto file : {"chatterbox-t3-turbo.gguf","chatterbox-s3gen.gguf","default_voice.wav"})
+        if (reason.starts_with("Missing ") && reason.substr(8) == file)
+            return {"startup","MISSING_ASSET",file};
+    if (reason.starts_with("No compatible Vulkan")) return {"startup","NO_GPU"};
+    if (reason.starts_with("Vulkan loader must support")) return {"startup","VULKAN_VERSION"};
+    if (reason.starts_with("Cannot load Mazzle")) return {"startup","RUNTIME_LOAD","MazzleChatterboxVulkanLoader.dll"};
+    return {"startup","RUNTIME_LOAD"};
+ }
  const std::string capabilityReason;
  bool deviceLost=false;
  void requireAvailable() const {
@@ -213,7 +224,12 @@ struct SpeechService::Impl {
  }
  std::string state="idle",detail,modelVariant,warmupPhase; double warmupMs=0,modelLoadMs=0,decoderPrepareMs=0;std::string decoderMode; std::atomic_bool warmupCancelled=false;
  Impl(std::filesystem::path path,std::filesystem::path d,std::filesystem::path root):assets(std::move(path)),data(std::move(d)),gameData(std::move(root)),capabilityReason(CheckCapability(assets)){
-  if(!capabilityReason.empty()){state="unavailable";detail=capabilityReason;}
+  if(!capabilityReason.empty()){
+      state="unavailable";detail=capabilityReason;
+      auto failure=capabilityFailure(capabilityReason);
+      failure.restart=true;
+      NativeDiagnostics::worker.record(failure);
+  }
   if(data.empty())data=std::filesystem::temp_directory_path()/"MazzleChatterbox";std::filesystem::create_directories(data/"audio");{std::ifstream settings(data/"runtime.json");if(settings){auto config=Json::parse(settings,nullptr,false);if(config.is_object()&&config.contains("stream")&&config["stream"].is_boolean())preferredStream=config["stream"].get<bool>();}}if(capabilityReason.empty())worker=std::thread([this]{run();});}
  ~Impl(){ {std::lock_guard lock(mutex);stopping=true;warmupCancelled=true;if(backgroundJob)backgroundJob->cancelled=true;for(auto&[id,j]:jobs)j->cancelled=true;refreshFull();}cv.notify_all();if(worker.joinable())worker.join();jobs.clear();queue.clear();if(fullMaster)fullMaster->DestroyVoice();fullEngine.Reset();}
  #include "full_audio.inl"
@@ -277,6 +293,7 @@ struct SpeechService::Impl {
     }else continue;
     if(job->cancelled)continue;job->state="preparing";stream=job->id==0?preferredStream:job->streaming;}
    SpeechGpu::BeginJob();
+   const char* stage="model_load";
    synthesisCancelled=&job->cancelled;
    try {
     if(!tts){
@@ -289,8 +306,10 @@ struct SpeechService::Impl {
      tts->set_cache_directory(data/"conditioning-v1");
      {std::lock_guard lock(mutex);modelLoadMs=double(GetTickCount64()-start);modelVariant="turbo";state="warming";}
      progress("Vulkan reference voice");
+     stage="voice_prepare";
      defaultConditioning=tts->prepare_voice(defaultVoice);
      defaultVoiceKey=VoiceKey(defaultVoice,std::filesystem::file_size(defaultVoice));
+     stage="warmup";
      tts->warmup(defaultConditioning,stream,progress);
 #else
      if (!runtimeLoaded) {
@@ -315,6 +334,7 @@ struct SpeechService::Impl {
     }
     const std::string mode=stream?"stream":"full";
     if(decoderMode!=mode){
+      stage="warmup";
       CheckDecoderAssets(assets,stream);
       auto start=GetTickCount64();
       {std::lock_guard lock(mutex);state="warming";warmupPhase="switching decoder";}
@@ -330,6 +350,7 @@ struct SpeechService::Impl {
     }
     if(job->id==0&&!job->background){synthesisCancelled=nullptr;continue;}
     CheckSynthesisCancelled();
+    stage="voice_prepare";
     const auto voiceStart=GetTickCount64();
     auto voice=job->request.value("voice",std::string{});
     auto voicePath=voice.empty()?defaultVoice:std::filesystem::u8path(voice);
@@ -385,6 +406,7 @@ struct SpeechService::Impl {
     const bool turbo = tts->manifest().variant == "turbo";
 #endif
     CheckSynthesisCancelled();
+    stage="synthesis";
     {std::lock_guard lock(mutex);job->state="synthesizing";}
     chatterbox::GenerationOptions options;
     if(turbo){options.top_k=1000;options.top_p=0.95f;options.min_p=0;}
@@ -411,7 +433,9 @@ struct SpeechService::Impl {
    }catch(std::exception const&e){
 #ifdef MAZZLE_CHATTERBOX_VULKAN
     const bool lost=dynamic_cast<const vk::DeviceLostError*>(&e)!=nullptr;
-    const auto error=SpeechGpu::Failure(e,lost);
+    // A released utterance does not cancel the service's own model warmup.
+    const bool cancelled=synthesisCancelled && synthesisCancelled->load();
+    const auto error=SpeechGpu::Failure(e,lost,stage,cancelled);
     if (lost) {
      {
       std::lock_guard lock(mutex);
@@ -520,6 +544,17 @@ void SpeechService::configure(bool stream){
  {std::ofstream out(temporary);out<<Json{{"stream",stream}}.dump();out.close();if(!out)throw std::runtime_error("Cannot save decoder preference");}
  if(!MoveFileExW(temporary.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING))throw std::runtime_error("Cannot replace decoder preference");
  impl->preferredStream=stream;impl->warmupPending=true;impl->cv.notify_all();
+}
+// Status() also services playback. A diagnostic read must never advance it.
+Json SpeechService::diagnostics() {
+    Json result;
+    {
+        std::lock_guard lock(impl->mutex);
+        result = {{"state",impl->state},{"capable",impl->capabilityReason.empty() && !impl->deviceLost}};
+    }
+    auto const& gpu = *SpeechGpu::selected.load();
+    NativeDiagnostics::adapter(result,gpu.index,gpu.name,gpu.source,gpu.id);
+    return result;
 }
 Json SpeechService::status(){std::lock_guard lock(impl->mutex);impl->refreshFull();size_t outstanding=0;for(auto const&[id,j]:impl->jobs)if(!Terminal(j->state))++outstanding;
  const auto& gpu=*SpeechGpu::selected.load();
